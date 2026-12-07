@@ -5,15 +5,72 @@ packages: .
 constraints: skylighting-format-blaze-html >= 0.1.2.2,
              skylighting-format-context >= 0.1.0.2,
              auto-update >= 0.2.6,
-             crypton >= 2.0.1
+             crypton >= 2.2
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/pandoc-types.git
+  tag: a1b99a41a380b3a8f53dd6ef3b3883ba2e2af813
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/skylighting
+  tag: 5dae8da737d88637aab5fd7c71612872f9a65a98
+  subdir: skylighting-core
+
+source-repository-package
+  type: git
+  location: https://github.com/pandoc/pandoc-lua-marshal.git
+  tag: e191efd22f33bc57b8a2ab5831b95987fcce3a6f
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/citeproc.git
+  tag: 4300a46bee141e83761e63254bd48225d66128fb
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/texmath.git
+  tag: e28ac2411c2fc9190b96ca1439b5295f99b04b05
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/commonmark-hs.git
+  tag: ceb108ac8d2e8483adcf9258f8b145b7167156e3
+  subdir: commonmark
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/commonmark-hs.git
+  tag: ceb108ac8d2e8483adcf9258f8b145b7167156e3
+  subdir: commonmark-pandoc
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/doctemplates.git
+  tag: 09736217ba074a282c704940a6f8cd95352ae33a
+
+source-repository-package
+  type: git
+  location: https://github.com/jgm/doclayout.git
+  tag: ffec40296d74dc8841a9bd1520cf57a7e2a61eb5
 
 -- GHC 9.14 ships base 4.22 and containers 0.8, which are newer than
 -- the upper bounds of these packages allow.
 if impl(ghc >= 9.14)
   allow-newer: serialise:base,
                serialise:containers,
-               cborg:base,
-               haddock-library:base
+               cborg:base
+
+-- Otherwise the solver prefers disabling the http flag to using
+-- allow-newer.  (Can still be overridden with -f-http.)
+package pandoc
+  flags: +http
+
+-- Use the bundled C zlib, so the build doesn't require any
+-- C libraries to be installed.
+package zlib
+  flags: +bundled-c-zlib
 
 if arch(wasm32)
   tests: False
@@ -47,7 +104,11 @@ if arch(wasm32)
 
   package pandoc-cli
     flags: +lua -repl -server
-    ld-options: -lwasi-emulated-process-clocks -lwasi-emulated-signal -lsetjmp
+    -- ghc-options rather than ld-options: cabal only passes ld-options
+    -- along when it finds an `ld` program on the PATH.
+    ghc-options: -optl-lwasi-emulated-process-clocks
+                 -optl-lwasi-emulated-signal
+                 -optl-lsetjmp
 
   package pandoc-lua-engine
     flags: -repl

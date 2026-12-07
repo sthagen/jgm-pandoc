@@ -27,6 +27,7 @@ import Data.Char (isAlphaNum, isDigit, isLetter, isPunctuation, isSpace)
 import Data.List (transpose, elemIndex, sortOn)
 import qualified Data.List as L
 import qualified Data.Map as M
+import qualified Text.Pandoc.MetaFields as MF
 import Data.Maybe
 import qualified Data.Set as Set
 import qualified Data.Attoparsec.Text as A
@@ -325,7 +326,7 @@ mmdTitleBlock = do
     let kvPairs = firstPair : restPairs
     blanklines
     updateState $ \st -> st{ stateMeta' = stateMeta' st <>
-                               return (Meta $ M.fromList kvPairs) }
+                               return (Meta $ MF.fromList kvPairs) }
 
 kvPair :: PandocMonad m => Bool -> MarkdownParser m (Text, MetaValue)
 kvPair allowEmpty = try $ do
@@ -466,7 +467,7 @@ noteBlock = do
      rest <- many $ try $ blanklines >> indentSpaces >> rawLines
      let raw = T.unlines (first:rest) <> "\n"
      optional blanklines
-     parsed <- parseFromString' parseBlocks raw
+     parsed <- parseFromString' (setPosition pos >> parseBlocks) raw
      oldnotes <- stateNotes' <$> getState
      case M.lookup ref oldnotes of
        Just _  -> logMessage $ DuplicateNoteReference ref pos
@@ -1038,10 +1039,6 @@ definitionListItem = try $ do
               ((if isTight
                    then fmap (fmap (fmap paraToPlain))
                    else id) (sequence contents))
-
-paraToPlain :: Block -> Block
-paraToPlain (Para ils) = Plain ils
-paraToPlain x = x
 
 definitionList :: PandocMonad m => MarkdownParser m (F Blocks)
 definitionList = try $ do

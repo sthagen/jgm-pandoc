@@ -26,15 +26,17 @@ module Text.Pandoc.Readers.Roff
   , RoffTokens(..)
   , linePartsToText
   , lexRoff
+  , lexRoffInputs
   )
 where
 
 import Safe (lastDef)
-import Control.Monad (void, guard)
+import Control.Monad (void, guard, when)
 import Control.Monad.Except (throwError)
+import Control.Monad.Trans (lift)
 import Text.Pandoc.Class.PandocMonad
        (getResourcePath, readFileFromDirs, PandocMonad(..), report)
-import Data.Char (isLetter, isLower, toLower, toUpper, isAlphaNum)
+import Data.Char (isLetter, isLower, toLower, toUpper)
 import Data.Default (Default)
 import qualified Data.Map as M
 import Data.List (intercalate)
@@ -63,6 +65,7 @@ defaultFontSpec = FontSpec False False False
 data LinePart = RoffStr T.Text
               | Font FontSpec
               | MacroArg Int
+              | AllMacroArgs Bool -- ^ @\\$*@ (False) or @\\$\@@ (True)
               deriving Show
 
 instance RoffLikeLexer RoffTokens where
@@ -106,7 +109,8 @@ instance RoffLikeLexer RoffTokens where
     font <- escapeArg <|> countChar 1 alphaNum
     font' <- if T.null font || font == "P"
                 then prevFont <$> getState
-                else return $ foldr processFontLetter defaultFontSpec $ T.unpack font
+                else return $ foldr processFontLetter defaultFontSpec $
+                       T.unpack $ fromNumericFont font
     updateState $ \st -> st{ prevFont = currentFont st
                            , currentFont = font' }
     return [Font font']
@@ -117,6 +121,12 @@ instance RoffLikeLexer RoffTokens where
       processFontLetter 'I' fs = fs{ fontItalic = True }
       processFontLetter 'C' fs = fs{ fontMonospace = True }
       processFontLetter _   fs = fs -- do nothing
+      -- the traditional font positions:
+      fromNumericFont "1" = "R"
+      fromNumericFont "2" = "I"
+      fromNumericFont "3" = "B"
+      fromNumericFont "4" = "BI"
+      fromNumericFont f   = f
 
 type Arg = [LinePart]
 
@@ -153,8 +163,9 @@ data RoffState = RoffState { customMacros     :: M.Map T.Text RoffTokens
                            , currentFont      :: FontSpec
                            , tableTabChar     :: Char
                            , roffMode         :: RoffMode
-                           , lastExpression   :: Maybe Bool
+                           , lastIeCondition  :: Maybe Bool -- ^ for .el
                            , afterConditional :: Bool
+                           , includeStack     :: [T.Text]
                            } deriving Show
 
 instance Default RoffState where
@@ -170,8 +181,9 @@ instance Default RoffState where
                   , currentFont = defaultFontSpec
                   , tableTabChar = '\t'
                   , roffMode = NormalMode
-                  , lastExpression = Nothing
+                  , lastIeCondition = Nothing
                   , afterConditional = False
+                  , includeStack = []
                   }
 
 type RoffLexer m = ParsecT Sources RoffState m
@@ -202,27 +214,31 @@ lexMacro = do
   guard $ sourceColumn pos == 1 || afterConditional st
   char '.' <|> char '\''
   skipMany spacetab
-  macroName <- takeWhileP isAlphaNum
+  -- macro names may contain any characters except spaces;
+  -- we also stop at escapes:
+  macroName <- takeWhileP (\c -> c /= ' ' && c /= '\t' && c /= '\n' &&
+                                 c /= '\r' && c /= '\\')
   case macroName of
     "nop" -> return mempty
+    "."   -> mempty <$ lexArgs -- stray end of macro definition
     "ie"  -> lexConditional "ie"
     "if"  -> lexConditional "if"
     "el"  -> lexConditional "el"
     "while" -> lexConditional "while"
                -- this doesn't get the semantics right but
                -- avoids parse errors
+    "ds"  -> lexStringDef macroName pos
+    "ds1" -> lexStringDef macroName pos
 
     _ -> do
        args <- lexArgs
        case macroName of
          ""     -> return mempty
          "TS"   -> lexTable pos
-         "de"   -> lexMacroDef args
-         "de1"  -> lexMacroDef args
-         "ds"   -> lexStringDef args
-         "ds1"  -> lexStringDef args
+         "de"   -> lexMacroDef macroName args pos
+         "de1"  -> lexMacroDef macroName args pos
          "sp"   -> return $ singleTok EmptyLine
-         "so"   -> lexIncludeFile args
+         "so"   -> lexIncludeFile args pos
          _      -> resolveMacro macroName args pos
 
 lexTable :: PandocMonad m => SourcePos -> RoffLexer m RoffTokens
@@ -237,14 +253,13 @@ lexTable pos = do
   skipMany lexComment
   spaces
   rows <- lexTableRows
-  morerows <- many $ try $ do
-    string ".T&"
+  morerows <- many $ do
+    try (string ".T&")
     skipMany spacetab
     newline
     lexTableRows
-  string ".TE"
-  skipMany spacetab
-  eofline
+  optional (string ".TE" *> skipMany spacetab *> eofline)
+  -- optional because groff allows a table to end with eof
   return $ singleTok $ Tbl opts (rows <> concat morerows) pos
 
 lexTableRows :: PandocMonad m => RoffLexer m [TableRow]
@@ -261,25 +276,36 @@ lexTableRows = do
 tableCell :: PandocMonad m => RoffLexer m RoffTokens
 tableCell = do
   pos <- getPosition
-  (enclosedCell <|> simpleCell) >>= lexRoff pos . T.pack
+  -- lex the cell using the current state, so that strings and
+  -- macros defined earlier are available:
+  st <- getState
+  (enclosedCell <|> simpleCell) >>= lift . lexRoffWith st pos
   where
   enclosedCell = do
     try (string "T{")
-    manyTill anyChar (try (string "T}"))
+    firstLine <- takeWhileP (/= '\n')
+    -- the closing T} must be at the beginning of a line:
+    otherLines <- manyTill (newline *> takeWhileP (/= '\n'))
+                           (try (newline *> string "T}"))
+    return $ T.intercalate "\n" (firstLine : otherLines)
   simpleCell = do
     tabChar <- tableTabChar <$> getState
-    many $ (char '\\' >> anyChar)
-       <|> (notFollowedBy (char tabChar <|> newline) >> anyChar)
+    T.concat <$> many
+      (takeWhile1P (\c -> c /= '\\' && c /= tabChar && c /= '\n')
+       <|> (T.cons '\\' . T.singleton) <$> (char '\\' *> anyChar))
 
 tableRow :: PandocMonad m => RoffLexer m [RoffTokens]
 tableRow = do
   tabChar <- tableTabChar <$> getState
-  c <- tableCell
-  cs <- many $ try (char tabChar >> tableCell)
-  skipMany spacetab
-  eofline
+  void $ lookAhead anyChar
+  cells <- ([] <$ lexEmptyLine)
+          <|> do c <- tableCell
+                 cs <- many $ try (char tabChar >> tableCell)
+                 skipMany spacetab
+                 eofline
+                 pure (c:cs)
   skipMany lexComment
-  return (c:cs)
+  return cells
 
 tableOptions :: PandocMonad m => RoffLexer m [TableOption]
 tableOptions = many1 tableOption <* spaces <* char ';'
@@ -337,12 +363,17 @@ tableColFormat = do
 -- We don't fully handle the conditional.  But we do
 -- include everything under '.ie n', which occurs commonly
 -- in man pages.
+--
+-- An '.el' takes the opposite of the condition of the most
+-- recent '.ie' (not '.if' or '.while').  The '.ie' records its
+-- condition only after its body has been lexed, so that an
+-- '.ie'/'.el' pair inside the body is handled first.
 lexConditional :: PandocMonad m => T.Text -> RoffLexer m RoffTokens
 lexConditional mname = do
   pos <- getPosition
   skipMany spacetab
   mbtest <- if mname == "el"
-               then fmap not . lastExpression <$> getState
+               then fmap not . lastIeCondition <$> getState
                else expression
   skipMany spacetab
   st <- getState -- save state, so we can reset it
@@ -353,7 +384,7 @@ lexConditional mname = do
               t <- manToken
               updateState $ \s -> s{ afterConditional = False }
               return t
-  case mbtest of
+  result <- case mbtest of
     Nothing    -> do
       setState st  -- reset state, so we don't record macros in skipped section
       report $ SkippedContent (T.cons '.' mname) pos
@@ -362,21 +393,35 @@ lexConditional mname = do
     Just False -> do
       setState st
       return mempty
+  when (mname == "ie") $
+    updateState $ \s -> s{ lastIeCondition = mbtest }
+  return result
 
 expression :: PandocMonad m => RoffLexer m (Maybe Bool)
 expression = do
-  raw <- charsInBalanced '(' ')' (T.singleton <$> (satisfy (/= '\n')))
-      <|> takeWhile1P (\c -> c /= ' ' && c /= '\t' && c /= '\n' && c /= '\r')
-  returnValue $
-    case raw of
-      "1"  -> Just True
-      "n"  -> Just True  -- nroff mode
-      "t"  -> Just False -- troff mode
-      _    -> Nothing
-  where
-    returnValue v = do
-      updateState $ \st -> st{ lastExpression = v }
-      return v
+  negated <- option False (True <$ char '!')
+  v <- definedTest <|> simpleTest
+  return $ if negated then not <$> v else v
+ where
+  notSpace c = c /= ' ' && c /= '\t' && c /= '\n' && c /= '\r'
+  definedTest = try $ do
+    char 'd'
+    skipMany spacetab
+    name <- takeWhile1P notSpace
+    Just . M.member name . customMacros <$> getState
+  simpleTest = do
+    raw <- charsInBalanced '(' ')' (T.singleton <$> (satisfy (/= '\n')))
+        <|> takeWhile1P notSpace
+    -- in copy mode, backslashes may be doubled:
+    return $
+      case T.replace "\\\\" "\\" raw of
+        "1"  -> Just True
+        "0"  -> Just False
+        "n"  -> Just True  -- nroff mode
+        "t"  -> Just False -- troff mode
+        "\\n(.g" -> Just True -- groff
+        "\\n[.g]" -> Just True -- groff
+        _    -> Nothing
 
 lexGroup :: PandocMonad m => RoffLexer m RoffTokens
 lexGroup = do
@@ -386,18 +431,31 @@ lexGroup = do
     groupstart = try $ string "\\{" <* optional (try (string "\\\n"))
     groupend   = try $ string "\\}"
 
-lexIncludeFile :: PandocMonad m => [Arg] -> RoffLexer m RoffTokens
-lexIncludeFile args = do
-  pos <- getPosition
+lexIncludeFile :: PandocMonad m
+               => [Arg] -> SourcePos -> RoffLexer m RoffTokens
+lexIncludeFile args pos =
   case args of
     (f:_) -> do
       let fp = linePartsToText f
-      dirs <- getResourcePath
-      result <- readFileFromDirs dirs $ T.unpack fp
-      case result of
-        Nothing  -> report $ CouldNotLoadIncludeFile fp pos
-        Just s   -> addToInput s
-      return mempty
+      stack <- includeStack <$> getState
+      if fp `elem` stack
+         then do
+           report $ CircularReference fp pos
+           return mempty
+         else do
+           dirs <- getResourcePath
+           result <- readFileFromDirs dirs $ T.unpack fp
+           case result of
+             Nothing  -> do
+               report $ CouldNotLoadIncludeFile fp pos
+               return mempty
+             Just s   -> do
+               st <- getState
+               (ts, st') <- lift $
+                 lexRoffWithState st{ includeStack = fp : stack }
+                   (initialPos (T.unpack fp)) s
+               setState st'{ includeStack = stack }
+               return ts
     []    -> return mempty
 
 resolveMacro :: PandocMonad m
@@ -407,51 +465,76 @@ resolveMacro macroName args pos = do
   case M.lookup macroName macros of
     Nothing -> return $ singleTok $ ControlLine macroName args pos
     Just ts -> do
-      let fillLP (MacroArg i)    zs =
+      let quoted arg = RoffStr "\"" : arg <> [RoffStr "\""]
+          fillLP (MacroArg 0) zs = RoffStr macroName : zs
+          fillLP (MacroArg i) zs =
             case drop (i - 1) args of
               []     -> zs
               (ys:_) -> ys <> zs
+          fillLP (AllMacroArgs q) zs =
+            intercalate [RoffStr " "] (map (if q then quoted else id) args)
+              <> zs
           fillLP z zs = z : zs
+      -- in a control line, an argument consisting of just \$* or \$@
+      -- expands to all of the arguments:
+      let fillArg [AllMacroArgs _] = args
+          fillArg arg = [foldr fillLP [] arg]
       let fillMacroArg (TextLine lineparts) =
             TextLine (foldr fillLP [] lineparts)
+          fillMacroArg (ControlLine n margs p) =
+            ControlLine n (concatMap fillArg margs) p
           fillMacroArg x = x
       return $ RoffTokens . fmap fillMacroArg . unRoffTokens $ ts
 
-lexStringDef :: PandocMonad m => [Arg] -> RoffLexer m RoffTokens
-lexStringDef args = do -- string definition
-   case args of
-     []     -> Prelude.fail "No argument to .ds"
-     (x:ys) -> do
-       let ts = singleTok $ TextLine (intercalate [RoffStr " " ] ys)
-       let stringName = linePartsToText x
-       updateState $ \st ->
-         st{ customMacros = M.insert stringName ts (customMacros st) }
+lexStringDef :: PandocMonad m
+             => T.Text -> SourcePos -> RoffLexer m RoffTokens
+lexStringDef mname pos = do -- string definition
+   skipMany spacetab
+   stringName <- linePartsToText . mconcat <$>
+                   many (escape <|> regularText <|> quoteChar)
+   if T.null stringName
+      then do
+        _ <- lexArgs
+        report $ SkippedContent ("." <> mname) pos
+      else do
+        skipMany spacetab
+        -- the value is the rest of the line, minus an optional
+        -- leading quote:
+        optional (char '"')
+        lparts <- coalesce . mconcat <$> many linePart
+        eofline
+        let ts = singleTok $ TextLine lparts
+        updateState $ \st ->
+          st{ customMacros = M.insert stringName ts (customMacros st) }
    return mempty
 
-lexMacroDef :: PandocMonad m => [Arg] -> RoffLexer m RoffTokens
-lexMacroDef args = do -- macro definition
-   updateState $ \st -> st{ roffMode = CopyMode }
-   (macroName, stopMacro) <-
-     case args of
-       (x : y : _) -> return (linePartsToText x, linePartsToText y)
-                      -- optional second arg
-       (x:_)       -> return (linePartsToText x, ".")
-       []          -> Prelude.fail "No argument to .de"
-   let stop = try $ do
-         char '.' <|> char '\''
-         skipMany spacetab
-         textStr stopMacro
-         _ <- lexArgs
-         return ()
-   ts <- mconcat <$> manyTill manToken stop
-   updateState $ \st ->
-     st{ customMacros = M.insert macroName ts (customMacros st)
-       , roffMode = NormalMode }
+lexMacroDef :: PandocMonad m
+            => T.Text -> [Arg] -> SourcePos -> RoffLexer m RoffTokens
+lexMacroDef mname args pos = do -- macro definition
+   case args of
+     []     -> report $ SkippedContent ("." <> mname) pos
+     (x:ys) -> do
+       let macroName = linePartsToText x
+       let stopMacro = case ys of
+                         (y:_) -> linePartsToText y -- optional second arg
+                         []    -> "."
+       let stop = try $ do
+             char '.' <|> char '\''
+             skipMany spacetab
+             textStr stopMacro
+             _ <- lexArgs
+             return ()
+       updateState $ \st -> st{ roffMode = CopyMode }
+       -- an unterminated definition extends to the end of input:
+       ts <- mconcat <$> manyTill manToken (stop <|> eof)
+       updateState $ \st ->
+         st{ customMacros = M.insert macroName ts (customMacros st)
+           , roffMode = NormalMode }
    return mempty
 
 lexArgs :: PandocMonad m => RoffLexer m [Arg]
 lexArgs = do
-  args <- many $ try oneArg
+  args <- map coalesce <$> many (try oneArg)
   skipMany spacetab
   eofline
   return args
@@ -503,7 +586,7 @@ lexLine = do
   case mode of
     CopyMode   -> optional $ try $ string "\\&"
     NormalMode -> return ()
-  lnparts <- mconcat <$> many1 linePart
+  lnparts <- coalesce . mconcat <$> many1 linePart
   eofline
   go lnparts
   where  -- return empty line if we only have empty strings;
@@ -511,6 +594,17 @@ lexLine = do
     go [] = return mempty
     go (RoffStr "" : xs) = go xs
     go xs = return $ singleTok $ TextLine xs
+
+-- | Merge adjacent 'RoffStr's.
+coalesce :: [LinePart] -> [LinePart]
+coalesce (RoffStr s : xs@(RoffStr _ : _)) =
+  RoffStr (T.concat (s : [t | RoffStr t <- strs])) : coalesce rest
+  where
+    (strs, rest) = span isRoffStr xs
+    isRoffStr RoffStr{} = True
+    isRoffStr _         = False
+coalesce (x:xs) = x : coalesce xs
+coalesce [] = []
 
 linePart :: PandocMonad m => RoffLexer m [LinePart]
 linePart = macroArg <|> escape <|>
@@ -521,12 +615,13 @@ macroArg = try $ do
   pos <- getPosition
   backslash
   char '$'
-  x <- escapeArg <|> countChar 1 digit
-  case safeRead x of
-    Just i  -> return [MacroArg i]
-    Nothing -> do
-      report $ SkippedContent ("illegal macro argument " <> x) pos
-      return []
+  ([AllMacroArgs False] <$ char '*') <|> ([AllMacroArgs True] <$ char '@') <|> do
+    x <- escapeArg <|> countChar 1 digit
+    case safeRead x of
+      Just i  -> return [MacroArg i]
+      Nothing -> do
+        report $ SkippedContent ("illegal macro argument " <> x) pos
+        return []
 
 regularText :: PandocMonad m => RoffLexer m [LinePart]
 regularText = do
@@ -558,9 +653,33 @@ linePartsToText = mconcat . map go
 
 -- | Tokenize a string as a sequence of roff tokens.
 lexRoff :: PandocMonad m => SourcePos -> T.Text -> m RoffTokens
-lexRoff pos txt = do
+lexRoff = lexRoffWith def
+
+-- | Tokenize several inputs in sequence, so that strings and macros
+-- defined in one are available in those that follow.
+lexRoffInputs :: PandocMonad m => [(SourcePos, T.Text)] -> m RoffTokens
+lexRoffInputs = go def
+  where
+    go _ [] = return mempty
+    go st ((pos, txt):rest) = do
+      (ts, st') <- lexRoffWithState st pos txt
+      (ts <>) <$> go st' rest
+
+-- | Tokenize a string as a sequence of roff tokens, starting with
+-- the given state.
+lexRoffWith :: PandocMonad m
+            => RoffState -> SourcePos -> T.Text -> m RoffTokens
+lexRoffWith st pos txt = fst <$> lexRoffWithState st pos txt
+
+-- | Like 'lexRoffWith', but also return the final state.
+lexRoffWithState :: PandocMonad m
+                 => RoffState -> SourcePos -> T.Text
+                 -> m (RoffTokens, RoffState)
+lexRoffWithState st pos txt = do
   eithertokens <- readWithM (do setPosition pos
-                                mconcat <$> many manToken) def txt
+                                ts <- mconcat <$> many manToken
+                                st' <- getState
+                                return (ts, st')) st txt
   case eithertokens of
     Left e       -> throwError e
-    Right tokenz -> return tokenz
+    Right result -> return result

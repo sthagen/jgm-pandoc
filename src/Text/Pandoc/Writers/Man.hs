@@ -19,7 +19,7 @@ import Control.Monad.State.Strict ( StateT, gets, modify, evalStateT )
 import Control.Monad.Trans (MonadTrans(lift))
 import Data.List (intersperse)
 import Data.List.NonEmpty (nonEmpty)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, catMaybes)
 import qualified Data.Map as M
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -31,7 +31,7 @@ import Text.Pandoc.Options
 import Text.DocLayout
 import Text.Pandoc.Shared
 import Text.Pandoc.URI
-import Text.Pandoc.Templates (renderTemplate)
+import Text.Pandoc.Walk (walk)
 import Text.Pandoc.Writers.Math
 import Text.Pandoc.Writers.Shared
 import Text.Pandoc.Writers.Roff
@@ -48,9 +48,6 @@ writeMan opts document =
 -- | Return roff man representation of document.
 pandocToMan :: PandocMonad m => WriterOptions -> Pandoc -> StateT WriterState m Text
 pandocToMan opts (Pandoc meta blocks) = do
-  let colwidth = if writerWrapText opts == WrapAuto
-                    then Just $ writerColumns opts
-                    else Nothing
   titleText <- inlineListToMan opts $ docTitle meta
   let title' = render Nothing titleText
   let setFieldsFromTitle =
@@ -80,10 +77,7 @@ pandocToMan opts (Pandoc meta blocks) = do
               $ setFieldsFromTitle
               $ defField "has-tables" hasTables
                 metadata
-  return $ render colwidth $
-    case writerTemplate opts of
-       Nothing  -> main
-       Just tpl -> renderTemplate tpl context
+  return $ renderWithTemplate opts context main
 
 escString :: WriterOptions -> Text -> Text
 escString opts = escapeString True (if writerPreferAscii opts
@@ -128,7 +122,10 @@ blockToMan _ b@(RawBlock f str)
       return empty
 blockToMan _ HorizontalRule = return $ literal ".PP" $$ literal "   *   *   *   *   *"
 blockToMan opts (Header level _ inlines) = do
-  contents <- inlineListToMan opts inlines
+  -- headings are bold, so font changes in them need to keep bold:
+  modify $ \st -> st{ stInHeader = True }
+  contents <- inlineListToMan opts (singleLine inlines)
+  modify $ \st -> st{ stInHeader = False }
   let heading = case level of
                   1 -> ".SH "
                   _ -> ".SS "
@@ -148,8 +145,10 @@ blockToMan opts (CodeBlock attr str) = do
 blockToMan opts (BlockQuote blocks) = do
   contents <- blockListToMan opts blocks
   return $ literal ".RS" $$ contents $$ literal ".RE"
-blockToMan opts (Table _ blkCapt specs thead tbody tfoot) =
-  let (caption, alignments, widths, headers, rows) = toLegacyTable blkCapt specs thead tbody tfoot
+blockToMan opts (Table attr blkCapt specs thead tbody tfoot) =
+  let (caption, alignments, widths, _, _) =
+        toLegacyTable blkCapt specs thead tbody tfoot
+      (headerGrid, bodyGrid) = tblGrids attr blkCapt specs thead tbody tfoot
       aligncode AlignLeft    = "l"
       aligncode AlignRight   = "r"
       aligncode AlignCenter  = "c"
@@ -161,19 +160,47 @@ blockToMan opts (Table _ blkCapt specs thead tbody tfoot) =
                    then repeat ""
                    else map (T.pack . printf "w(%0.1fn)" . (70 *)) widths
   -- 78n default width - 8n indent = 70n
-  let coldescriptions = literal $ T.unwords
-                        (zipWith (\align width -> aligncode align <> width)
-                        alignments iwidths) <> "."
-  colheadings <- mapM (blockListToMan opts) headers
-  let makeRow cols = literal "T{" $$
-                     vcat (intersperse (literal "T}@T{") cols) $$
-                     literal "T}"
-  let colheadings' = if all null headers
+  let colformats = zip (map aligncode alignments) iwidths
+  let coldescriptions = vcat $ map literal $
+                        tblFormatLines colformats headerGrid bodyGrid
+  -- Vertical space at the beginning of a cell misaligns the cells
+  -- in a row.  So we render paragraphs as Plain, separated by .sp
+  -- (.PP would also reset the indentation), and if a cell starts
+  -- with another kind of block (e.g. a list, which uses .IP), we
+  -- suppress paragraph spacing in the cell with .PD 0:
+  let cellToMan bs = do
+        d <- vcat <$> zipWithM cellBlockToMan (Nothing : map Just bs) bs
+        pure $ case bs of
+                 (Para{}:_)  -> d
+                 (Plain{}:_) -> d
+                 []          -> d
+                 _           -> literal ".PD 0" $$ d $$ literal ".PD"
+      cellBlockToMan prev (Para ils) =
+        (case prev of
+           Nothing        -> id
+           Just Header{}  -> id -- see blockListToMan
+           Just Para{}    -> (literal ".sp" $$)
+           Just Plain{}   -> (literal ".sp" $$)
+           Just _         -> (literal ".PP" $$))
+        <$> blockToMan opts (Plain ils)
+      cellBlockToMan _ b = blockToMan opts b
+  -- in the data, a column spanned from the left has no entry, and
+  -- a column spanned from above has an empty entry:
+  let entryToMan (TblCell bs) = Just . textBlock <$> cellToMan bs
+      entryToMan TblEmpty     = pure $ Just $ textBlock empty
+      entryToMan TblVSpan     = pure $ Just empty
+      entryToMan TblHSpan     = pure Nothing
+      textBlock d = literal "T{" $$ d $$ literal "T}"
+  let rowToMan entries =
+        hcat . intersperse (char '@') . catMaybes <$> mapM entryToMan entries
+  -- font changes in header cells need to keep bold:
+  modify $ \st -> st{ stInHeader = True }
+  colheadings <- mapM rowToMan headerGrid
+  modify $ \st -> st{ stInHeader = False }
+  let colheadings' = if null colheadings
                         then empty
-                        else makeRow colheadings $$ char '_'
-  body <- mapM (\row -> do
-                         cols <- mapM (blockListToMan opts) row
-                         return $ makeRow cols) rows
+                        else vcat colheadings $$ char '_'
+  body <- mapM rowToMan bodyGrid
   return $ literal ".PP" $$ caption' $$
            literal ".TS" $$ literal "tab(@);" $$ coldescriptions $$
            colheadings' $$ vcat body $$ literal ".TE"
@@ -205,10 +232,9 @@ bulletListItemToMan opts (Plain first:rest) = do
                    then empty
                    else literal ".RS 2" $$ rest' $$ literal ".RE"
   return (first'' $$ rest'')
-bulletListItemToMan opts (first:rest) = do
-  first' <- blockToMan opts first
-  rest' <- blockListToMan opts rest
-  return $ literal "\\(bu .RS 2" $$ first' $$ rest' $$ literal ".RE"
+bulletListItemToMan opts blocks = do
+  contents <- blockListToMan opts blocks
+  return $ literal ".IP \\(bu 2" $$ literal ".RS 2" $$ contents $$ literal ".RE"
 
 -- | Convert ordered list item (a list of blocks) to man.
 orderedListItemToMan :: PandocMonad m
@@ -227,7 +253,8 @@ orderedListItemToMan opts num indent (first:rest) = do
   let first'' = literal (".IP \"" <> T.pack num' <> "\" " <> tshow indent) $$ first'
   let rest''  = if null rest
                    then empty
-                   else literal ".RS 4" $$ rest' $$ literal ".RE"
+                   else literal (".RS " <> tshow indent) $$ rest' $$
+                        literal ".RE"
   return $ first'' $$ rest''
 
 -- | Convert definition list item (label, list of blocks) to man.
@@ -238,7 +265,8 @@ definitionListItemToMan :: PandocMonad m
 definitionListItemToMan opts (label, defs) = do
   -- in most man pages, option and other code in option lists is boldface,
   -- but not other things, so we try to reproduce this style:
-  labelText <- inlineListToMan opts label
+  -- the tag of .TP must be a single line:
+  labelText <- inlineListToMan opts (singleLine label)
   contents <- if null defs
                  then return empty
                  else case mconcat defs of
@@ -269,6 +297,19 @@ blockListToMan opts blocks =
    go [] = []
    go (h@Header{} : Para ils : rest) = h : Plain ils : go rest
    go (x : xs) = x : go xs
+
+-- | Simplify inlines for a context where the output must be a
+-- single line, such as a heading: links and images are replaced
+-- by their text, since they are rendered using macros on separate
+-- lines, and line breaks are replaced by spaces.
+singleLine :: [Inline] -> [Inline]
+singleLine = walk go
+  where
+    go (Link _ txt _)       = Span nullAttr txt
+    go (Image _ alt _)      = Span nullAttr alt
+    go LineBreak            = Space
+    go (Math DisplayMath m) = Math InlineMath m
+    go x                    = x
 
 -- | Convert list of Pandoc inline elements to man.
 inlineListToMan :: PandocMonad m => WriterOptions -> [Inline] -> StateT WriterState m (Doc Text)
@@ -306,6 +347,10 @@ inlineToMan opts (Code _ str) =
   withFontFeature 'C' (return (literal $ escString opts str))
 inlineToMan opts (Str str@(T.uncons -> Just ('.',_))) =
   return $ afterBreak "\\&" <> literal (escString opts str)
+-- T} at the beginning of a line would end a text block in a table:
+inlineToMan opts (Str str)
+  | "T}" `T.isPrefixOf` str =
+  return $ afterBreak "\\&" <> literal (escString opts str)
 inlineToMan opts (Str str) = return $ literal $ escString opts str
 inlineToMan opts (Math InlineMath str) =
   lift (texMathToInlines InlineMath str) >>= inlineListToMan opts
@@ -317,8 +362,9 @@ inlineToMan _ il@(RawInline f str)
   | otherwise         = do
       report $ InlineNotRendered il
       return empty
-inlineToMan _ LineBreak = return $
-  cr <> literal ".PD 0" $$ literal ".P" $$ literal ".PD" <> cr
+-- Note: we don't use .P here, because it would end an
+-- indented paragraph (e.g. a list item).
+inlineToMan _ LineBreak = return $ cr <> literal ".br" <> cr
 inlineToMan _ SoftBreak = return $ afterBreak "\\" <> space
 inlineToMan _ Space = return $ afterBreak "\\" <> space
 inlineToMan opts (Link _ txt (src, _))
@@ -353,7 +399,9 @@ formatSource :: WriterOptions -> FormatOptions -> [SourceLine] -> Doc Text
 formatSource wopts fopts = vcat . map (formatSourceLine wopts fopts)
 
 formatSourceLine :: WriterOptions -> FormatOptions -> SourceLine -> Doc Text
-formatSourceLine _wopts _fopts [] = blankline
+-- note: we don't use blankline here, since consecutive blanklines
+-- are collapsed:
+formatSourceLine _wopts _fopts [] = literal "\n"
 formatSourceLine wopts fopts ts@((_,firstTxt):_) =
   (case T.uncons firstTxt of
      Just ('.',_) -> literal "\\&"

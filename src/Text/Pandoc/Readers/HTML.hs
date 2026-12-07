@@ -66,7 +66,7 @@ import Text.Pandoc.Options (
 import Text.Pandoc.Parsing hiding ((<|>))
 import Text.Pandoc.Shared (
     addMetaField, extractSpaces, htmlSpanLikeElements, renderTags',
-    safeRead, tshow, formatCode)
+    safeRead, tshow, formatCode, plainToPara)
 import Text.Pandoc.URI (escapeURI)
 import Text.Pandoc.Walk
 import Text.TeXMath (readMathML, writeTeX)
@@ -89,7 +89,7 @@ readHtmlWithDepth :: (PandocMonad m, ToSources a)
                   -> a
                   -> m Pandoc
 readHtmlWithDepth depth opts inp = do
-  let tags = stripPrefixes $ canonicalizeTags $
+  let tags = forceTags $ stripPrefixes $ canonicalizeTags $
              parseTagsOptions parseOptions{ optTagPosition = True }
              (sourcesToText $ toSources inp)
       parseDoc = do
@@ -123,6 +123,20 @@ extractMain bs =
    getMain b@(Div (_,_,kvs) _)
      | Just "main" <- lookup "role" kvs = [b]
    getMain _ = []
+
+-- | Evaluate each tag's fields as the parser reaches it. tagsoup builds
+-- them lazily from its own intermediate data, which would otherwise stay
+-- alive until the whole document has been converted.
+forceTags :: [Tag Text] -> [Tag Text]
+forceTags = foldr (\t ts -> forceTag t `seq` (t : ts)) []
+ where
+  forceTag t = case t of
+    TagOpen n as   -> n `seq` foldr (\(k, v) r -> k `seq` v `seq` r) () as
+    TagClose n     -> n `seq` ()
+    TagText x      -> x `seq` ()
+    TagComment x   -> x `seq` ()
+    TagWarning x   -> x `seq` ()
+    TagPosition r c -> r `seq` c `seq` ()
 
 -- Strip namespace prefixes on tags (not attributes)
 stripPrefixes :: [Tag Text] -> [Tag Text]
@@ -310,7 +324,7 @@ eFootnote = do
        _ -> False)
   let attr = toStringAttr attr'
   let ident = fromMaybe "" (lookup "id" attr)
-  content <- pInTags tag block
+  content <- local (\s -> s{ inNoteBody = True }) $ pInTags tag block
   updateState $ \s ->
     s {noteTable = M.insert ident content (noteTable s)}
 
@@ -422,7 +436,11 @@ parseTypeAttr _   = DefaultStyle
 pOrderedList :: PandocMonad m => TagParser m Blocks
 pOrderedList = try $ do
   TagOpen _ attribs' <- pSatisfy (matchTagOpen "ol" [])
-  isNoteList <- inFootnotes <$> getState
+  -- an <ol> inside the body of a note is an ordered list, not the
+  -- list of notes (#11852):
+  inNotes <- inFootnotes <$> getState
+  inBody <- asks inNoteBody
+  let isNoteList = inNotes && not inBody
   let attribs = toStringAttr attribs'
   let start = fromMaybe 1 $ lookup "start" attribs >>= safeRead
   let style = fromMaybe DefaultStyle
@@ -485,8 +503,6 @@ fixPlains inList bs = if any isParaish bs'
         isParaish OrderedList{}    = not inList
         isParaish DefinitionList{} = not inList
         isParaish _                = False
-        plainToPara (Plain xs) = Para xs
-        plainToPara x          = x
         bs' = B.toList bs
 
 pRawTag :: PandocMonad m => TagParser m Text
@@ -639,7 +655,8 @@ pHrule :: PandocMonad m => TagParser m Blocks
 pHrule = do
   pSelfClosing (=="hr") (const True)
   inNotes <- inFootnotes <$> getState
-  return $ if inNotes
+  inBody <- asks inNoteBody
+  return $ if inNotes && not inBody
               then mempty
               else B.horizontalRule
 

@@ -1,5 +1,375 @@
 # Revision history for pandoc
 
+## pandoc 3.14 (2026-11-10)
+
+  * Support `PANDOC_DATA_DIRS` for data file lookup (#7922).
+    If `PANDOC_DATA_DIRS` is set, the (absolute) directories it lists are
+    searched, in order, for data files not found in the user data directory,
+    before falling back to the default data files.  This covers templates,
+    filters, defaults files, metadata files, CSL styles, and other data files.
+    If `PANDOC_DATA_DIRS` is set, print its value in `--version` output.
+
+  * Reset sourcepos when parsing footnotes and grid table cells (#12001,
+    extends fix for #11888). Otherwise, when one of these ends a
+    file, relative paths in it can be rebased against the next
+    file on the command line.
+
+  * LaTeX reader:
+
+    + Fix duplicated text after a control space at line end (#12051, Asuka).
+    + Handle pandoc's deferred footnotes (`\pandocfootnotemark{n}` and
+      `\pandocfootnotetext{n}{..}`) as produced by the LaTeX writer for
+      notes in tables, captions, etc.
+    + Ignore definitions of `\pandocbounded`, `\pandocfootnotemark`,
+      and `\pandocfootnotetext` (e.g. from pandoc's template), which
+      the reader handles directly. Previously these definitions were
+      expanded, producing garbage and losing content.
+    + Fix file-crossing bug in `rawLaTeXParser` (#12072).
+      The raw LaTeX parser didn't work properly when crossing
+      from one source file to another.
+
+  * Typst reader:
+
+    + Handle `columns: auto` in grid (#12061).
+
+  * HTML reader:
+
+    + Don't drop ordered lists and rules inside footnotes (#11852).
+      Previously an `<ol>` inside the body of a note was treated as the list of
+      notes, and its items were lost.  Similarly, an `<hr>` inside a note was
+      dropped.
+
+  * RST reader:
+
+    + Strip minimum indentation from indented blocks (#12071). Previously
+      the indentation of the first line was stripped, so lines with
+      less indentation lost all their leading whitespace. Now, as
+      in docutils, the minimum indentation is stripped and relative
+      indentation is preserved.
+    + Require descriptions in option list items (#12063).
+
+  * ODT reader:
+
+    + Support the `styles` extension (#12060).
+
+  * Docx reader:
+
+    + Merge adjacent styled code blocks (#9183, Caio Vinícius).
+      Without `+styles`, consecutive "Source Code" paragraphs are combined into
+      a single code block by `combineBlocks`. With `+styles`, each paragraph is
+      first wrapped in a `Div` carrying its `custom-style` attribute, so
+      the `CodeBlock` case no longer matched and every line became its
+      own `Div [CodeBlock]`.
+    + Don't drop contents of customXml element (#12050).
+    + Read all underline types (#11988, Patrick Creighton).
+    + Follow `w:numStyleLink` in abstract numberings (#9222, Caio Vinícius).
+
+  * Pptx reader:
+
+    + Don't add spaces between text runs (#12016, Nacho García).
+    + Read the shapes inside group shapes (#12017, Nacho García).
+    + Read equations and markup-compatibility blocks (#12025, Nacho Garcia).
+    + Read speaker notes (Nacho García, #12023). Each slide's notes are now read
+      into a `notes` div at the end of the slide's blocks, the form the pptx
+      writer turns into speaker notes, so pptx -> Markdown -> pptx keeps them.
+    + Read charts as tables (Nacho García, #12023). Previously, a chart was read
+      as a placeholder text. We now create a table from the chart's cached
+      data. The table is put in a `chart` Div whose `type` attribute holds
+      the chart type. The chart's title becomes the table captions.
+      The chart code is in Text.Pandoc.Readers.OOXML.Charts.
+    + Mark hidden slides with a `hidden` class on the header
+      (Nacho García, #12023).
+    + Handle merged table cells (Nacho García).
+    + Parse bold, italic, sub/superscript and hyperlinks (Nacho García). Text runs
+      were previously read as plain text, so their formatting and hyperlinks
+      were lost.
+    + Read inherited bullets, numbering and nested lists (#12042, Nacho García).
+    + Skip slide number placeholders (#12045, Nacho García).
+
+  * Xlsx reader:
+
+    + Resolve package-absolute relationship targets (#12013, Nacho García).
+    + Read inline strings and rich text as written (#12014, Nacho García).
+    + Look up a cell's font through its cell format (#12033, Nacho García).
+    + Read merged cells as spans (Nacho García).
+    + Render dates and times (Nacho García).
+    + Render numbers as Excel's General format (Nacho García, #12023).
+    + Read charts (#12043, Nacho García). Charts are now read as tables using
+      the cached data.
+
+  * Docx writer:
+
+    + Implement flip-flopping for emph (#11961). Emph within emph becomes upright.
+      This is important for correct formatting of titles in CSL, among other
+      things. LaTeX does this automatically, and in HTML we achieve it via CSS.
+
+  * EPUB writer:
+
+    + Fix `id` clash with added title header (#12003, Alain Lesage).
+    + Skip dates that cannot be normalized (#12002, Alain Lesage).
+
+  * Ipynb writer:
+
+    + Make ANSI escape stripping linear (#7744, Jeremy Levartovsky).
+
+  * Vimwiki reader:
+
+    + Support rejected todos (tyler000000).
+
+  * LaTeX writer:
+
+    + Fix hyperlinks for deferred footnotes (#11936). Notes in tables,
+      captions, and definition list terms are rendered as a mark
+      followed later by the note text. Previously we used
+      `\footnotemark{}` and `\footnotetext` with manual adjustments to
+      the footnote counter. But hyperref anchors each `\footnotetext` at
+      the destination of the most recent `\footnotemark`, so when there
+      were several such notes, all of the texts got the last mark's
+      anchor and the links for the other marks were broken. We now emit
+      `\pandocfootnotemark{n}` and `\pandocfootnotetext{n}{..}`, where
+      `n` is a unique id. These macros, defined in the default template
+      when the `deferred-notes` variable is set, save the footnote mark
+      and hyperref anchor at the mark and restore them at the text. This
+      removes the need for counter arithmetic, works when the footnote
+      counter is reset by chapter, and handles notes nested inside
+      deferred notes (whose texts are now emitted after the text
+      containing their marks). **Note:** Users of custom LaTeX
+      templates, or of LaTeX fragments produced without `--standalone`,
+      will need to include the definitions of `\pandocfootnotemark` and
+      `\pandocfootnotetext` from the default template.
+    + Allow repeated longtable captions (#4558, Václav Haisman). If a
+      table has a `repeat-caption` class, captions will be repeated on
+      each page of a longtable.
+
+  * HTML styles template:
+
+    + Add emph flip-flopping. So, emph within emph renders as upright, etc.
+    + Move `@print` rules to end (#12064), so they aren't overridden.
+
+  * Text.Pandoc.PDF:
+
+    + PDF via LaTeX: do at most 3 runs when only a TOC is present
+      (#12012, Alain Lesage).
+
+  * Text.Pandoc.Class:
+
+    + Export new functions `getDataDirs` and `getPandocDataDirs`. [API change]
+
+  * Text.Pandoc.Citeproc:
+
+    + `removeFinalPeriod` now acts across Link boundary.
+
+  * pandoc-lua-engine: raise lower bound for pandoc to 3.13 (#12066).
+
+  * Depend on texmath 0.13.3.5, commonmark 0.3.2, commonmark-extensions 0.2.8,
+    citeproc 0.14.2, typst 0.12.1, emojis 0.1.6, skylighting 0.15.0.1.
+
+  * New bounds for crypton in pandoc-lua-engine and pandoc.
+
+  * Makefile:
+
+    + Fix release-templates target so it pushes tags.
+    + Remove default CABALOPTS. These can be put in cabal.project.local.
+      This will ensure that the same options are used by HLS, so that rebuilds
+      aren't needed.
+    + `make check-cabal`: exit with error status on outdated deps.
+    + Reorganize `check-cabal`; add `check-sdist` target we can run separately.
+
+  * cabal.project: specify `+http` flag for all ghc versions.
+
+  * Minimize the test docx, odt, pptx files. This reduces the
+    size of the test files (and release tarball) by 1.79 MB.
+
+## pandoc 3.13 (2026-10-26)
+
+  * Report the location of errors in defaults files (#8759, Andrzej Rybczak).
+    An invalid value in a defaults file gave an error at the start of the
+    file, with no indication of the field. The error now names the option and
+    points at its value.
+
+  * Use yamlet for YAML parsing. Pandoc parsed YAML with the yaml
+    package, which depends on the C library libyaml. It now uses
+    yamlet, a pure Haskell YAML 1.2 parser. Values still go
+    through the existing aeson instances. Note these behavior changes:
+
+    + `yes`, `no`, `on`, `off`, `y` and `n` are strings,
+      not booleans, as in YAML 1.2.
+    + YAML errors now show the file, the line and the column, with the
+      offending line. In metadata blocks the line is the line in the
+      document.
+    + Duplicate keys in a mapping are an error. They were a warning.
+    + `.5`, `.inf` and `.nan` are numbers.
+
+  * Docx reader:
+
+    + Read `w:fldSimple` fields (#11944, Aslak Hellesøy).
+    + Keep grid columns that have no width (#11989, Patrick Creighton).
+      `w:w` is optional on `w:gridCol`, but `elemToTblGrid` skipped the grid
+      columns that had none. The table then had fewer columns than its rows had
+      cells, and the extra cells were dropped. Every grid column is now kept.
+      If any of them has no (readable) width, all columns get the default
+      width.
+    + Fix namespaces in notes and comments (#11991, Patrick Creighton).
+      The contents of footnotes, endnotes and comments were read with the
+      namespace prefixes declared in word/document.xml rather than in their own
+      parts.
+    + Records the indentation of each list level and track the open
+      list levels; an unnumbered paragraph whose left indentation
+      matches the text indentation of an open level is treated as a continuation
+      of that level's current item, rather than as a block quote (cf. #9197).
+    + Recover from fields with a missing instruction (#11943, enieuwy).
+      This fixes a bug that could lead to content being omitted.
+    + Fix regression (from 3.11) in parsing column widths (#11969).
+      The regression caused only the first column to get
+      assigned its alignment; every other column received default alignment.
+      In addition, in 3.11 alignment was taken from the header row if present;
+      this changed behavior from earlier versions, which took it from the first
+      body row. We revert to the earlier behavior, using the header row only if
+      there are no body rows. It's common for the header to have different
+      alignment than the rest.
+    + Keep tracked paragraph marks inside notes (#11971, Aslak Hellesøy).
+
+  * RST reader:
+
+    + Allow inline markup and bare links after `:`, `/`, `'`, `"`, `<`
+      (Wleeaf). Fixes a regression since 3.2.1; these characters could no
+      longer precede an inline markup start-string or a bare URI or email
+      address, although the reStructuredText spec allows them.
+      Also implement the rule that a start-character between an opening
+      character and its closing counterpart, as in `(*)` or `"*"`,
+      does not trigger inline markup.
+
+  * RTF reader:
+
+    + Fix tokenization bug (#11981). We were consuming certain
+      symbols after `\uNNNN` during tokenization. This led to an
+      *extra* character being consumed as the "fallback," so
+      letters went missing after encoded unicode characters.
+
+  * LaTeX reader:
+
+    + Detect macro expansion loops across `doMacros` calls (#11088).
+
+  * ODT reader:
+
+    + Fix start numbers with `text:continue-numbering` (#9595).
+
+  * Markdown writer:
+
+    + Write wide tables as grid tables instead of falling back to HTML
+      (#11945, Aslak Hellesøy).
+    + Don't drop notes in notes.
+    + Fix regression with code block language (#11987). We try to
+      identify which class is a language name and emit that as the gfm
+      style info string. If none of the classes match a
+      recognized language, before 3.10.1 we emitted the first
+      class; fater 3.10.1, we emit nothing. This commit reverts to
+      the pre-3.10.1 behavior.
+
+  * RST writer:
+
+    + Don't drop notes in notes.
+
+  * Haddock writer:
+
+    + Don't drop notes in notes.
+
+  * Docx writer:
+
+    + Fix multi-paragraph list items (#9197). Previously the docx
+      writer gave the second and subsequent paragraphs of a list
+      item numbering from a separate list with an invisible bullet.
+      This looked right, but semantically these paragraphs were
+      items of another list, which is what Word, screen readers,
+      and pandoc's own docx reader saw; the list was also split in
+      three. The writer now gives these paragraphs no numbering,
+      just an indentation that lines them up with the text of the
+      list item (as Word's "List Continue" styles do).
+
+  * LaTeX writer:
+
+    + Use braces around term containing `=` (#11954). This is needed for
+      the new LaTeX list code, which is triggered by using `pdfstandard`.
+
+  * PowerPoint writer:
+
+    + Add `clrMapOvr` to notes slides (#11935, Gaurav Vijay Jadhav).
+      This makes them importable by Keynote.
+    + Include `lang` in core document properties.
+
+  * DocBook, JATS, TEI writers:
+
+    + Apply `writerIdentifierPrefix` prefix consistently.
+
+  * Typst writer:
+
+    + Escape `...` and `-?` ligatures (#11979).
+    + Use `getLang` to determine lang and region.
+      Previously only the `lang` metadata field was consulted, so
+      `lang` could not be set properly using a variable.
+
+  * Text.Pandoc.Translations:
+
+    + `readTranslations` now takes the path of the file, for error
+       messages [API change].
+
+  * Text.Pandoc.Writers.Shared:
+
+    + Add `wrapColumns`, `renderWithTemplate` [API change].
+      These factor out code that was repeated in about 20 writers: computing the
+      line length from writerWrapText/writerColumns, and rendering the body with
+      or without the template.
+
+  * Text.Pandoc.Shared:
+
+    + Export `plainToPara` and `paraToPlain`. [API change]
+
+  * Text.Pandoc.PDF:
+
+    + Make `--presentational-hints` default for weasyprint.
+      This is necessary to get list attributes (start, ordered
+      list type, etc.) working properly (#11976).
+
+  * cabal.project:
+
+    + Use bundle C option for zlib by default.
+      This allows pandoc to be built without first installing the C library
+      zlib. Those who want to use the system zlib can still compile pandoc
+      that way by overriding this setting in cabal.project.local, or
+      just installing directly from Hackage.
+    + Default to `+http` on GHC >= 9.14 (previously done only in
+      CI), so local builds behave the same; `-f-http` still overrides it.
+    + Pass wasm link flags for `pandoc-cli` as `ghc-options`.
+      cabal only passes ld-options along when it finds an `ld` program on the
+      PATH.  In an environment without one (e.g. `nix shell` with just the
+      ghc-wasm-meta toolchain), the flags were silently dropped and linking
+      pandoc.wasm failed with undefined `setjmp` and clock symbols.
+      Use `-optl- ghc-options` instead, which GHC passes to its
+      linker regardless.
+
+  * Makefile:
+
+    + Add `release` target.
+    + Improve `make pandoc-templates` so it does the whole job.
+    + Use bash as `SHELL` (`check-cabal` uses `pushd`, `check-version-sync`
+      uses `==`).
+    + Fix `$(id -u)` in `debpkg`, which make expanded to empty.
+    - Fix missing `echo` in `validate-docx-golden-tests{,2}`.
+    - Ensure pandoc is built before rules that run it to produce files.
+    - Use `git ls-files` for `SOURCEFILES`, not the main branch's tree.
+    - Drop redundant `embed_data_files` flag in `quick-stack`.
+
+  * Use released citeproc 0.14.1.1, texmath 0.13.3.3,
+    gridtables 0.1.1.1 (#9085).
+
+  * MANUAL.txt:
+
+    + Clarify the effect of `raw_html` in commonmark formats (#8305).
+
+  * Bump bounds on crypton, crypton-x509-system, tasty-bench.
+
+  * Add `tools/circleci-build-release.sh`, `tools/github-build-release.sh`.
+
 ## pandoc 3.12.1 (2026-10-07)
 
   * New input and output format: `fodt` (#4010). This is ODF's

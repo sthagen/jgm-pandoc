@@ -16,6 +16,7 @@ We target version 1.5 of the RTF spec.
 module Text.Pandoc.Readers.RTF (readRTF) where
 
 import qualified Data.IntMap as IntMap
+import qualified Data.IntSet as IntSet
 import qualified Data.Sequence as Seq
 import Control.Monad
 import Control.Monad.Except (throwError)
@@ -34,7 +35,7 @@ import Text.Pandoc.Options
 import Text.Pandoc.Parsing
 import Text.Pandoc.Logging (LogMessage(UnsupportedCodePage))
 import Text.Pandoc.Shared (tshow)
-import Data.Char (isAlphaNum, chr, isAscii, isLetter, isSpace, ord)
+import Data.Char (chr, isAscii, isLetter, isSpace, ord)
 import qualified Data.ByteString.Lazy as BL
 import Data.Maybe (mapMaybe, fromMaybe)
 import Safe (lastMay, initSafe, headDef)
@@ -261,7 +262,8 @@ tok = do
      <|> (ControlSymbol <$> anyChar) )
   controlWord = do
     name <- letterSequence
-    param <- parameter <* optional delimChar
+    param <- parameter
+    optional (char ' ')
     case name of
       "bin" -> do
         let n = fromMaybe 0 param
@@ -318,9 +320,6 @@ isSpecial '}' = True
 isSpecial '\\' = True
 isSpecial '\n' = True
 isSpecial _ = False
-
-delimChar :: PandocMonad m => RTFParser m Char
-delimChar = satisfy (\c -> not (isAlphaNum c || isSpecial c))
 
 modifyGroup :: PandocMonad m
             => (Properties -> Properties)
@@ -450,12 +449,16 @@ inGroup p = do
 getStyleFormatting :: PandocMonad m => Int -> RTFParser m [Tok]
 getStyleFormatting stynum = do
   stylesheet <- sStylesheet <$> getState
-  case IntMap.lookup stynum stylesheet of
-    Nothing -> return []
-    Just sty ->
-      case styleBasedOn sty of
-        Just i -> (<> styleFormatting sty)  <$> getStyleFormatting i
-        Nothing -> return $ styleFormatting sty
+  let go visited n =
+        case IntMap.lookup n stylesheet of
+          Nothing -> []
+          Just sty ->
+            case styleBasedOn sty of
+              -- ignore a cyclic \sbasedon chain (#12121):
+              Just i | not (IntSet.member i visited)
+                -> go (IntSet.insert i visited) i <> styleFormatting sty
+              _ -> styleFormatting sty
+  return $ go (IntSet.singleton stynum) stynum
 
 isMetadataField :: Text -> Bool
 isMetadataField "title" = True

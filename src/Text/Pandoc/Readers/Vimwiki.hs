@@ -1,5 +1,4 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE CPP #-}
 {- |
    Module      : Text.Pandoc.Readers.Vimwiki
    Copyright   : Copyright (C) 2017-2020 Yuchen Pei
@@ -372,7 +371,7 @@ blocksThenInline = try $ do
 listTodoMarker :: PandocMonad m => VwParser m Inlines
 listTodoMarker = try $ do
   x <- (many spaceChar >> char '[')
-       *> oneOf " .oOX"
+       *> oneOf " .oOX-"
        <* (char ']' >> spaceChar)
   return $ makeListMarkerSpan x
 
@@ -384,6 +383,7 @@ makeListMarkerSpan x =
             'o' -> "done2"
             'O' -> "done3"
             'X' -> "done4"
+            '-' -> "rejected"
             _   -> ""
     in
       B.spanWith ("", [cl], []) mempty

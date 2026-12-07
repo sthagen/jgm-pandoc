@@ -6,6 +6,7 @@
 - Agustín Martín Barbero
 - Akash Patel
 - Akos Marton
+- Alain Lesage
 - Albert Krewinkel
 - Albert Lei
 - Alex Ivkin
@@ -29,6 +30,7 @@
 - Andreas Deininger
 - Andreas Lööw
 - Andreas Scherer
+- Andrzej Rybczak
 - Andres Freund
 - Andrew Dunning
 - Andy Morris
@@ -46,6 +48,7 @@
 - Artyom Kazak
 - Aslak Hellesøy
 - Asliddinbek Azizovich
+- Asuka
 - B. Scott Michel
 - Bastien Dumont
 - Ben Firshman
@@ -64,6 +67,7 @@
 - Brent Yorgey
 - Brian Leung
 - Bryan O'Sullivan
+- Caio Vinícius
 - Caleb McDaniel
 - Caleb Mclennan
 - Calvin Beck
@@ -217,6 +221,7 @@
 - Jens Oehlschlägel
 - Jesse Hathaway
 - Jeremie Knuesel
+- Jeremy Levartovsky
 - Jérémy Bobbio
 - Jeroen de Haas
 - Jerry Sky
@@ -317,6 +322,7 @@
 - Mohamed Akram
 - Morgan Willcock
 - Morton Fox
+- Nacho García
 - Nathan Gass
 - Naveen
 - Neil Mayhew
@@ -345,6 +351,7 @@
 - Owen McGrath
 - Pablo Rodríguez
 - Pascal Wagler
+- Patrick Creighton
 - Pau RE
 - Paul Rivier
 - Paul Tilley
@@ -466,6 +473,7 @@
 - William Lupton
 - William Rusnack
 - Winnie Hellmann
+- Wleeaf
 - Wout Gevaert
 - Wrong-Code
 - Xavier Olive
@@ -496,6 +504,7 @@
 - dbecher-ito
 - ebiim
 - ech0
+- enieuwy
 - etclub
 - favonia
 - gemmaro
@@ -553,6 +562,7 @@
 - thsutton
 - thron7
 - timo-a
+- tyler000000
 - vijayphoenix
 - vkraven
 - wgevaert

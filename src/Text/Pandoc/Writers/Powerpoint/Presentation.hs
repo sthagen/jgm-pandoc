@@ -61,6 +61,7 @@ import Text.Pandoc.Writers.Shared (lookupMetaInlines, lookupMetaBlocks
                                  , lookupMetaString, toTableOfContents
                                  , toLegacyTable)
 import qualified Data.Map as M
+import qualified Text.Pandoc.MetaFields as MF
 import qualified Data.Set as S
 import Data.Maybe (maybeToList, fromMaybe, listToMaybe, isNothing)
 import Data.Monoid (Any(..))
@@ -188,6 +189,7 @@ data DocProps = DocProps { dcTitle :: Maybe T.Text
                          , dcKeywords :: Maybe [T.Text]
                          , dcDescription :: Maybe T.Text
                          , cpCategory :: Maybe T.Text
+                         , dcLanguage :: Maybe T.Text
                          , dcDate :: Maybe T.Text
                          , customProperties :: Maybe [(T.Text, T.Text)]
                          } deriving (Show, Eq)
@@ -1177,7 +1179,7 @@ metaToDocProps meta =
                   [] -> Nothing
                   ss -> Just $ T.intercalate "_x000d_\n" ss
 
-      customProperties' = case [(k, lookupMetaString k meta) | k <- M.keys (unMeta meta)
+      customProperties' = case [(k, lookupMetaString k meta) | k <- map fst (MF.toList (unMeta meta))
                                , k `notElem` ["title", "author", "keywords", "description"
                                              , "subject","lang","category"]] of
                   [] -> Nothing
@@ -1189,6 +1191,7 @@ metaToDocProps meta =
             , dcKeywords = keywords
             , dcDescription = description
             , cpCategory = Shared.stringify <$> lookupMeta "category" meta
+            , dcLanguage = Shared.stringify <$> lookupMeta "lang" meta
             , dcDate =
               let t = Shared.stringifyInlines (docDate meta)
               in if T.null t

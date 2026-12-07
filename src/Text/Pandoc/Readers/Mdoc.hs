@@ -251,7 +251,8 @@ parsePrologue = do
   (Lit section _) <- lit
   arch <- optionMaybe (toString <$> lit)
   eol
-  emptyMacro "Os"
+  -- the operating system name, e.g. .Os Debian, isn't used
+  macro "Os" >> manyTill arg eol
   let adjust = B.setMeta "title" (B.str title)
              . B.setMeta "date" date
              . B.setMeta "section" (B.str section)
@@ -300,6 +301,7 @@ parseSynopsisSection :: PandocMonad m => MdocParser m Blocks
 parseSynopsisSection = do
   sec <- currentSection <$> getState
   guard $ sec == ShSynopsis
+  notFollowedBy' sectionEnd
   parseSynopsis sectionEnd
 
 parseMiniSynopsis :: PandocMonad m => MdocParser m Blocks
@@ -755,6 +757,24 @@ parsePq = lineEnclosure "Pq" $ \x -> "(" <> x <> ")"
 parsePo :: PandocMonad m => MdocParser m Inlines
 parsePo = multilineEnclosure "Po" "Pc" $ \x -> "(" <> x <> ")"
 
+-- Xo/Xc can group inlines over several lines anywhere, not only in the
+-- head of an .It.  Like multilineEnclosure, but a missing Xc is tolerated.
+parseXo :: PandocMonad m => MdocParser m Inlines
+parseXo = do
+  macro "Xo"
+  amNested <- inLineEnclosure <$> getState
+  modifyState $ \s -> s{inLineEnclosure = False}
+  openDelim <- mconcat <$> many (parseDelim Open)
+  optional eol
+  contents <- option mempty parseInlines
+  closed <- option False (True <$ macro "Xc")
+  closeDelim <-
+    if amNested || not closed
+       then mempty
+       else mconcat <$> many (parseDelim Close) <* optional eol
+  modifyState $ \s -> s{inLineEnclosure = amNested}
+  return $ openDelim <> contents <> closeDelim
+
 parseBq :: PandocMonad m => MdocParser m Inlines
 parseBq = lineEnclosure "Bq" $ \x -> "[" <> x <> "]"
 
@@ -1119,6 +1139,7 @@ otherInlineMacros =
       parseDo,
       parseQo,
       parsePo,
+      parseXo,
       parseBo,
       parseBro,
       parseAo,

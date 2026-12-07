@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP                 #-}
 {-# LANGUAGE FlexibleContexts    #-}
 {-# LANGUAGE LambdaCase          #-}
 {-# LANGUAGE OverloadedStrings   #-}
@@ -21,7 +20,7 @@ module Text.Pandoc.App.OutputSettings
   , optToOutputSettings
   , sandbox'
   ) where
-import qualified Data.Map as M
+import qualified Data.HashMap.Strict.InsOrd as OM
 import qualified Data.Text as T
 import Text.DocTemplates (toVal, Context(..), Val(..))
 import qualified Control.Exception as E
@@ -167,7 +166,7 @@ optToOutputSettings scriptingEngine opts = do
 
   syntaxMap <- case optSyntaxDefinitions opts of
                   [] -> return defaultSyntaxMap
-                  sdefs -> (\m -> M.map (resolveKeywords m) m) <$>
+                  sdefs -> resolveKeywords <$>
                             foldM addSyntaxMap defaultSyntaxMap sdefs
 
   hlStyle <- case optSyntaxHighlighting opts of
@@ -180,12 +179,12 @@ optToOutputSettings scriptingEngine opts = do
       setListVariableM k vs ctx = do
         let ctxMap = unContext ctx
         return $ Context $
-          case M.lookup k ctxMap of
-              Just (ListVal xs) -> M.insert k
+          case OM.lookup k ctxMap of
+              Just (ListVal xs) -> OM.insert k
                                   (ListVal $ xs ++ map toVal vs) ctxMap
-              Just v -> M.insert k
+              Just v -> OM.insert k
                          (ListVal $ v : map toVal vs) ctxMap
-              Nothing -> M.insert k (toVal vs) ctxMap
+              Nothing -> OM.insert k (toVal vs) ctxMap
 
   let getTextContents fp = (fst <$> fetchItem (T.pack fp)) >>= toTextM fp
 
@@ -287,7 +286,7 @@ optToOutputSettings scriptingEngine opts = do
 -- | Set text value in text context unless it is already set.
 setVariableM :: Monad m
              => T.Text -> T.Text -> Context T.Text -> m (Context T.Text)
-setVariableM key val (Context ctx) = return $ Context $ M.alter go key ctx
+setVariableM key val (Context ctx) = return $ Context $ OM.alter go key ctx
   where go Nothing             = Just $ toVal val
         go (Just x)            = Just x
 

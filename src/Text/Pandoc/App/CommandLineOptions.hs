@@ -40,9 +40,9 @@ import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Safe (tailDef)
-import Skylighting (Syntax (..), defaultSyntaxMap)
+import Skylighting (SyntaxMap(..), defaultSyntaxMap)
 import System.Console.GetOpt
-import System.Environment (getArgs, getProgName)
+import System.Environment (getArgs, getProgName, lookupEnv)
 import System.Exit (exitSuccess)
 import System.FilePath
 import System.IO (stdout)
@@ -65,6 +65,7 @@ import Control.Monad.Except (ExceptT(..), runExceptT, throwError)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as B
 import qualified Data.Map as M
+import qualified Data.HashMap.Strict.InsOrd as OM
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Text.Pandoc.UTF8 as UTF8
@@ -142,12 +143,9 @@ handleOptInfo engine info = E.handle (handleError . Left) $ do
            mapM_ (UTF8.hPutStrLn stdout . T.pack . showExt)
               (extensionsToList allExts)
     ListHighlightLanguages -> do
-      let langs = [ T.unpack (T.toLower (sShortname s))
-                  | s <- M.elems defaultSyntaxMap
-                  , sShortname s `notElem`
-                     [T.pack "Alert", T.pack "Alert_indent"]
-                  ]
-      mapM_ (UTF8.hPutStrLn stdout . T.pack) (sort langs)
+      let langs = filter (`notElem` ["Alert", "Alert_indent"])
+                    (M.keys (smShortnameIndex defaultSyntaxMap))
+      mapM_ (UTF8.hPutStrLn stdout) (sort langs)
     ListHighlightStyles -> do
       mapM_ (UTF8.hPutStrLn stdout . fst) highlightingStyles
     PrintDefaultTemplate mbout fmt -> do
@@ -387,7 +385,7 @@ options =
                        Right (val :: Val Text) ->
                          return opt{ optVariables =
                                       let Context m = optVariables opt
-                                       in Context $ M.insert (T.pack key) val m }
+                                       in Context $ OM.insert (T.pack key) val m }
                            -- note that this replaces any existing value, which
                            -- is different from what --variable does
                        Left err'  -> optError $ PandocOptionError $
@@ -964,11 +962,8 @@ options =
     , option "T" ["title-prefix"]
                  (ReqArg
                   (\arg opt ->
-                    return opt {
-                       optVariables =
-                         setVariable "title-prefix" (T.pack arg) $
-                           optVariables opt,
-                       optStandalone = True })
+                    return opt { optTitlePrefix = Just (T.pack arg)
+                               , optStandalone = True })
                   "STRING")
                  Files
                  (T.pack "Window title prefix")
@@ -992,10 +987,8 @@ options =
     , option "" ["epub-cover-image"]
                  (ReqArg
                   (\arg opt ->
-                     return opt { optVariables =
-                       setVariable "epub-cover-image"
-                         (T.pack $ normalizePath arg) $
-                         optVariables opt })
+                     return opt { optEpubCoverImage =
+                       Just (normalizePath arg) })
                   "FILE")
                  Files
                  (T.pack "EPUB cover image")
@@ -1100,9 +1093,8 @@ options =
      , option "" ["citation-abbreviations"]
                  (ReqArg
                   (\arg opt ->
-                     return opt{ optMetadata =
-                                  addMeta "citation-abbreviations"
-                                    (normalizePath arg) $ optMetadata opt })
+                     return opt{ optCitationAbbreviations =
+                                    Just (normalizePath arg) })
                    "FILE")
                  Files
                  (T.pack "Citation abbreviations file")
@@ -1401,7 +1393,7 @@ deprecatedOption o msg = do
 -- | Set text value in text context.  Create list if it has a value already,
 -- or add to a list value.
 setVariable :: Text -> Text -> Context Text -> Context Text
-setVariable key val (Context ctx) = Context $ M.alter go key ctx
+setVariable key val (Context ctx) = Context $ OM.alter go key ctx
   where go Nothing             = Just $ toVal val
         go (Just (ListVal xs)) = Just $ ListVal $ xs ++ [toVal val]
         go (Just x)            = Just $ ListVal [x, toVal val]
@@ -1457,10 +1449,12 @@ versionInfo features mbScriptingEngineName suffix = do
   let scriptingLine = case mbScriptingEngineName of
                         Nothing -> []
                         Just name -> ["Scripting engine: " ++ name]
+  mbPandocDirs <- System.Environment.lookupEnv "PANDOC_DATA_DIRS"
   UTF8.putStr $ T.unlines $ map T.pack $
     ["pandoc " ++ showVersion pandocVersion ++ suffix] ++
     featuresLine ++
     scriptingLine ++
-    ["User data directory: " ++ defaultDatadir,
-     copyrightMessage]
+    ["User data directory: " ++ defaultDatadir] ++
+    maybe [] (\d -> ["PANDOC_DATA_DIRS: " ++ d]) mbPandocDirs ++
+    [copyrightMessage]
   exitSuccess

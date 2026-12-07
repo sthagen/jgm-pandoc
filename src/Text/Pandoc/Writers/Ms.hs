@@ -21,7 +21,7 @@ TODO:
 
 module Text.Pandoc.Writers.Ms ( writeMs ) where
 import Control.Monad.State.Strict
-    ( gets, modify, evalStateT )
+    ( gets, modify, evalStateT, runState, State )
 import Control.Monad ( MonadPlus(mplus), liftM, unless, forM )
 import Data.Containers.ListUtils (nubOrd)
 import Data.Char (isAscii, isLower, isUpper, ord)
@@ -44,11 +44,11 @@ import Text.Pandoc.Options
 import Text.DocLayout hiding (Color)
 import Text.DocTemplates (lookupContext)
 import Text.Pandoc.Shared
-import Text.Pandoc.Templates (renderTemplate)
 import Text.Pandoc.Writers.Math
 import Text.Pandoc.Writers.Shared
 import Text.Pandoc.Writers.Roff
 import Text.Pandoc.Writers.Markdown (writePlain)
+import Text.Pandoc.Walk (walk, walkM)
 import Text.Printf (printf)
 import Text.TeXMath (writeEqn)
 import qualified Data.Text.Encoding as TE
@@ -62,9 +62,6 @@ writeMs opts document =
 -- | Return roff ms representation of document.
 pandocToMs :: PandocMonad m => WriterOptions -> Pandoc -> MS m Text
 pandocToMs opts (Pandoc meta blocks) = do
-  let colwidth = if writerWrapText opts == WrapAuto
-                    then Just $ writerColumns opts
-                    else Nothing
   title <- chomp <$> inlineListToMs' opts (lookupMetaInlines "title" meta)
   metadata <- metaToContext opts
               (blockListToMs opts)
@@ -91,10 +88,7 @@ pandocToMs opts (Pandoc meta blocks) = do
               $ defField "author-meta" (T.intercalate "; " authorsMeta)
               $ defField "highlighting-macros" highlightingMacros
               $ resetField "title" title metadata
-  return $ render colwidth $
-    case writerTemplate opts of
-       Nothing  -> main
-       Just tpl -> renderTemplate tpl context
+  return $ renderWithTemplate opts context main
 
 escapeStr :: WriterOptions -> Text -> Text
 escapeStr opts =
@@ -191,7 +185,13 @@ blockToMs opts (Header level (ident,classes,_) inlines) = do
   modify $ \st -> st{ stInHeader = True }
   let inlines' = map breakToSpace inlines
   contents <- inlineListToMs' opts inlines'
-  plainContents <- inlinesToPlain inlines'
+  -- the TOC entry and PDF bookmark must be on a single line, and
+  -- shouldn't include notes:
+  let tocInlines = singleLine $ walk removeNote inlines
+      removeNote (Note _) = Span nullAttr []
+      removeNote x        = x
+  tocContents <- inlineListToMs opts tocInlines
+  plainContents <- inlinesToPlain tocInlines
   modify $ \st -> st{ stInHeader = False }
   let (heading, secnum) = if writerNumberSections opts &&
                               "unnumbered" `notElem` classes
@@ -224,7 +224,7 @@ blockToMs opts (Header level (ident,classes,_) inlines) = do
                              (if T.null secnum
                                  then empty
                                  else literal secnum <> literal "\\~\\~")
-                              <> contents))
+                              <> tocContents))
                          $$ literal ".XE"
                     else empty
   modify $ \st -> st{ stFirstPara = True }
@@ -239,7 +239,7 @@ blockToMs opts (CodeBlock attr str) = do
   return $
     literal ".IP" $$
     literal ".nf" $$
-    literal "\\f[C]" $$
+    literal "\\f[CR]" $$
     ((case T.uncons str of
       Just ('.',_) -> literal "\\&"
       _            -> mempty) <> hlCode) $$
@@ -253,8 +253,10 @@ blockToMs opts (BlockQuote blocks) = do
   contents <- blockListToMs opts blocks
   setFirstPara
   return $ literal ".QS" $$ contents $$ literal ".QE"
-blockToMs opts (Table _ blkCapt specs thead tbody tfoot) =
-  let (caption, alignments, widths, headers, rows) = toLegacyTable blkCapt specs thead tbody tfoot
+blockToMs opts (Table attr blkCapt specs thead tbody tfoot) =
+  let (caption, alignments, widths, _, _) =
+        toLegacyTable blkCapt specs thead tbody tfoot
+      (headerGrid, bodyGrid) = tblGrids attr blkCapt specs thead tbody tfoot
       aligncode AlignLeft    = "l"
       aligncode AlignRight   = "r"
       aligncode AlignCenter  = "c"
@@ -264,30 +266,50 @@ blockToMs opts (Table _ blkCapt specs thead tbody tfoot) =
   let isSimple = all (== 0) widths
   let totalWidth = 70
   -- 78n default width - 8n indent = 70n
-  let coldescriptions = literal $ T.unwords
-                        (zipWith (\align width -> aligncode align <>
-                                    if width == 0
-                                       then ""
-                                       else T.pack $
-                                              printf "w(%0.1fn)"
-                                              (totalWidth * width))
-                        alignments widths) <> "."
-  colheadings <- mapM (blockListToMs opts) headers
-  let makeRow cols = literal "T{" $$
-                     vcat (intersperse (literal "T}\tT{") cols) $$
-                     literal "T}"
-  let colheadings' = if all null headers
+  let colformats = zip (map aligncode alignments)
+                       (map (\width -> if width == 0
+                                          then ""
+                                          else T.pack $ printf "w(%0.1fn)"
+                                                 (totalWidth * width))
+                            widths)
+  let coldescriptions = vcat $ map literal $
+                        tblFormatLines colformats headerGrid bodyGrid
+  -- In the data, a column spanned from the left has no entry, and
+  -- a column spanned from above has an empty entry.  In body cells,
+  -- if the table has column widths, we set the line length to the
+  -- width of the cell, i.e. of the columns it spans.
+  let entriesToMs _ [] = pure []
+      entriesToMs isHeader ((w, TblCell bs) : rest) = do
+        let spanned = takeWhile (isHSpan . snd) rest
+        d <- cellToMs isHeader (w + sum (map fst spanned)) bs
+        (Just d :) <$> entriesToMs isHeader rest
+      entriesToMs isHeader ((w, TblEmpty) : rest) = do
+        d <- cellToMs isHeader w []
+        (Just d :) <$> entriesToMs isHeader rest
+      entriesToMs isHeader ((_, TblVSpan) : rest) =
+        (Just empty :) <$> entriesToMs isHeader rest
+      entriesToMs isHeader ((_, TblHSpan) : rest) =
+        (Nothing :) <$> entriesToMs isHeader rest
+      isHSpan TblHSpan = True
+      isHSpan _        = False
+      cellToMs isHeader w bs =
+        (\d -> literal "T{" $$ d $$ literal "T}") .
+        (if isSimple || isHeader
+            then id
+            else (literal (".nr LL " <>
+                   T.pack (printf "%0.1fn" (w * totalWidth))) $$)) <$>
+        blockListToMs opts bs
+  let rowToMs isHeader entries =
+        hcat . intersperse (char '\t') . catMaybes <$>
+          entriesToMs isHeader (zip widths entries)
+  -- font changes in header cells need to keep bold:
+  modify $ \st -> st{ stInHeader = True }
+  colheadings <- mapM (rowToMs True) headerGrid
+  modify $ \st -> st{ stInHeader = False }
+  let colheadings' = if null colheadings
                         then empty
-                        else makeRow colheadings $$ char '_'
-  body <- mapM (\row -> do
-                         cols <- mapM (\(cell, w) ->
-                                   (if isSimple
-                                       then id
-                                       else (literal (".nr LL " <>
-                                              T.pack (printf "%0.1fn"
-                                                (w * totalWidth))) $$)) <$>
-                                   blockListToMs opts cell) (zip row widths)
-                         return $ makeRow cols) rows
+                        else vcat colheadings $$ char '_'
+  body <- mapM (rowToMs False) bodyGrid
   setFirstPara
   return $ literal ".PP" $$ caption' $$
            literal ".na" $$ -- we don't want justification in table cells
@@ -348,10 +370,9 @@ bulletListItemToMs opts (Plain first:rest) = do
                    then empty
                    else literal ".RS 3" $$ rest' $$ literal ".RE"
   return (first'' $$ rest'')
-bulletListItemToMs opts (first:rest) = do
-  first' <- blockToMs opts first
-  rest' <- blockListToMs opts rest
-  return $ literal "\\(bu .RS 3" $$ first' $$ rest' $$ literal ".RE"
+bulletListItemToMs opts blocks = do
+  contents <- blockListToMs opts blocks
+  return $ literal ".IP \\(bu 3" $$ literal ".RS 3" $$ contents $$ literal ".RE"
 
 -- | Convert ordered list item (a list of blocks) to ms.
 orderedListItemToMs :: PandocMonad m
@@ -380,8 +401,22 @@ definitionListItemToMs :: PandocMonad m
                        -> ([Inline],[[Block]])
                        -> MS m (Doc Text)
 definitionListItemToMs opts (label, defs) = do
-  labelText <- withFontFeature 'B' $
-                 inlineListToMs' opts $ map breakToSpace label
+  -- Notes can't go directly in the .IP tag: the .FS ... .FE would
+  -- end up inside it, and the note mark \** would be interpolated
+  -- (and so incremented) more than once.  So we format each mark in
+  -- a box before the .IP, use the box in the tag, and output the
+  -- notes later, with the definition.
+  let (label', labelNotes) = extractNotes (singleLine label)
+  labelText <- withFontFeature 'B' $ inlineListToMs' opts label'
+  modify $ \st -> st{ stNotes = reverse labelNotes <> stNotes st }
+  let markBox i = vcat
+        [ literal (".box " <> noteMarkBox i)
+        , ".ev " <> literal (noteMarkBox i) -- so the indent is 0
+        , "\\**"
+        , ".br"
+        , ".ev"
+        , ".box"
+        , literal (".chop " <> noteMarkBox i) ]
   contents <- if null defs
                  then return empty
                  else liftM vcat $ forM defs $ \blocks -> do
@@ -394,8 +429,27 @@ definitionListItemToMs opts (label, defs) = do
                                   mapM (\item -> blockToMs opts item) rest
                         first' <- blockToMs opts first
                         return $ first' $$ literal ".RS 3" $$ rest' $$ literal ".RE"
-  return $ nowrap (literal ".IP " <> doubleQuotes labelText <> " 3") $$
+  return $ vcat (zipWith (\i _ -> markBox i) [1..] labelNotes) $$
+           nowrap (literal ".IP " <> doubleQuotes labelText <> " 3") $$
            contents
+
+-- | Name of the box used for the mark of the nth note in a
+-- definition list term.
+noteMarkBox :: Int -> Text
+noteMarkBox i = "pandoc*fn" <> tshow i
+
+-- | Replace notes with references to the boxes containing their
+-- marks (see 'definitionListItemToMs'), returning the notes in order.
+extractNotes :: [Inline] -> ([Inline], [Note])
+extractNotes ils = (ils', reverse notes)
+  where
+    (ils', notes) = runState (walkM go ils) []
+    go :: Inline -> State [Note] Inline
+    go (Note bs) = do
+      modify (bs :)
+      n <- gets length
+      return $ RawInline (Format "ms") ("\\*[" <> noteMarkBox n <> "]")
+    go x = return x
 
 -- | Convert list of Pandoc block elements to ms.
 blockListToMs :: PandocMonad m
@@ -459,6 +513,9 @@ inlineToMs opts (Code attr str) = do
 inlineToMs opts (Str str) = do
   let shim = case T.uncons str of
                   Just ('.',_) -> afterBreak "\\&"
+                  -- T} at the beginning of a line would end a text
+                  -- block in a table:
+                  _ | "T}" `T.isPrefixOf` str -> afterBreak "\\&"
                   _            -> empty
   smallcaps <- gets stSmallCaps
   if smallcaps
@@ -571,7 +628,8 @@ handleNotes opts fallback = do
      then return fallback
      else do
        modify $ \st -> st{ stNotes = [] }
-       vcat <$> mapM (handleNote opts) notes
+       -- stNotes is in reverse order:
+       vcat <$> mapM (handleNote opts) (reverse notes)
 
 handleNote :: PandocMonad m => WriterOptions -> Note -> MS m (Doc Text)
 handleNote opts bs = do
@@ -593,6 +651,19 @@ breakToSpace :: Inline -> Inline
 breakToSpace SoftBreak = Space
 breakToSpace LineBreak = Space
 breakToSpace x         = x
+
+-- | Simplify inlines for a context where the output must be a
+-- single line, such as the tag of an @.IP@: links and images are
+-- replaced by their text, since they may be rendered using requests
+-- on separate lines, display math by inline math, and line breaks
+-- by spaces.
+singleLine :: [Inline] -> [Inline]
+singleLine = walk go
+  where
+    go (Link _ txt _)       = Span nullAttr txt
+    go (Image _ alt _)      = Span nullAttr alt
+    go (Math DisplayMath m) = Math InlineMath m
+    go x                    = breakToSpace x
 
 -- Highlighting
 
@@ -628,7 +699,7 @@ toMacro sty toktype =
                           ['I' | tokItalic] <> "]"
                      else empty
         resetfont = if tokBold || tokItalic
-                       then literal "\\\\f[C]"
+                       then literal "\\\\f[CR]"
                        else empty
         tokSty = Map.lookup toktype (tokenStyles sty)
         tokCol = (tokSty >>= tokenColor) `mplus` defaultColor sty

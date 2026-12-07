@@ -19,8 +19,8 @@ import Data.Default (Default)
 import Control.Monad (mzero, guard, void)
 import Control.Monad.Trans (lift)
 import Control.Monad.Except (throwError)
-import Data.Maybe (catMaybes, isJust)
-import Data.List (intersperse)
+import Data.Maybe (catMaybes)
+import Data.List (intersperse, mapAccumL)
 import qualified Data.Text as T
 import Text.Pandoc.Builder as B
 import Text.Pandoc.Class.PandocMonad (PandocMonad(..), report)
@@ -70,7 +70,7 @@ readMan :: (PandocMonad m, ToSources a)
         -> m Pandoc
 readMan opts s = do
   let Sources inps = toSources s
-  tokenz <- mconcat <$> mapM (uncurry lexRoff) inps
+  tokenz <- lexRoffInputs inps
   let state = def {readerOptions = opts} :: ManState
   eitherdoc <- readWithMTokens parseMan state
      (Foldable.toList . unRoffTokens $ tokenz)
@@ -112,29 +112,38 @@ parseTable = do
   updateState $ \st -> st { tableCellsPlain = True }
   let isTbl Tbl{} = True
       isTbl _     = False
-  Tbl _opts rows pos <- msatisfy isTbl
+  Tbl _opts rows _pos <- msatisfy isTbl
   case rows of
-    ((as,_):_) -> try (do
-      let as' = map (columnTypeToAlignment . columnType) as
-      guard $ all isJust as'
-      let alignments = catMaybes as'
-      let (headerRow', bodyRows') =
+    (_:_) -> do
+      let numcols = maximum $ map (length . fst) rows
+      -- the alignment of a column is determined by the first format
+      -- row that gives it one (so, e.g., spans are skipped):
+      let colAlignment i =
+            case [al | (fs, _) <- rows
+                     , f <- take 1 (drop i fs)
+                     , Just al <- [columnTypeToAlignment (columnType f)]] of
+              (al:_) -> al
+              []     -> AlignDefault
+      let alignments = map colAlignment [0 .. numcols - 1]
+      let (headerRows', bodyRows') =
             case rows of
               (h:x:bs)
-               | isHrule x -> (h, bs)
-              _ -> (([],[]), rows)
-      headerRow <- mapM parseTableCell $ snd headerRow'
-      bodyRows <- mapM (mapM parseTableCell . snd) bodyRows'
+               | isHrule x -> ([h], filter (not . isHrule) bs)
+              _ -> ([], filter (not . isHrule) rows)
+      let parseRow (fs, cells) = rowEntries fs <$> mapM parseTableCell cells
+      headerRows <- mapM parseRow headerRows'
+      bodyRows <- mapM parseRow bodyRows'
       isPlainTable <- tableCellsPlain <$> getState
       let widths = if isPlainTable
                       then repeat ColWidthDefault
-                      else repeat $ ColWidth (1.0 / fromIntegral (length alignments))
+                      else repeat $ ColWidth (1.0 / fromIntegral numcols)
       return $ compactifyTable
              $ B.table B.emptyCaption (zip alignments widths)
-                  (TableHead nullAttr $ toHeaderRow headerRow)
-                  [TableBody nullAttr 0 [] $ map toRow bodyRows]
-                  (TableFoot nullAttr [])) <|> fallback pos
-    [] -> fallback pos
+                  (TableHead nullAttr $ toRows headerRows)
+                  [TableBody nullAttr 0 [] $ toRows bodyRows]
+                  (TableFoot nullAttr [])
+    [] -> do -- empty table
+      return $ B.table B.emptyCaption [] (TableHead nullAttr []) [] (TableFoot nullAttr [])
 
  where
 
@@ -147,30 +156,37 @@ parseTable = do
     let blockstcell = try $ do
           skipMany memptyLine
           mconcat <$> many parseBlock <* eof
+    -- a cell can only be parsed as plain if it has no blank lines
+    -- (except at the start) or tables, so don't try otherwise:
+    let isBlockToken EmptyLine = True
+        isBlockToken Tbl{}     = True
+        isBlockToken _         = False
+    let mightBePlain = not $ any isBlockToken $
+                         dropWhile isEmptyLine ts'
     res <- if null ts'
-              then return $ Right mempty
-              else lift $ readWithMTokens plaintcell st ts'
+              then return $ Just mempty
+              else if mightBePlain
+                      then either (const Nothing) Just <$>
+                             lift (readWithMTokens plaintcell st ts')
+                      else return Nothing
     case res of
-      Left _  -> do
+      Nothing -> do
         res' <- lift $ readWithMTokens blockstcell st ts'
         case res' of
           Left _  -> Prelude.fail "Could not parse table cell"
           Right x -> do
             updateState $ \s -> s{ tableCellsPlain = False }
             return x
-      Right x -> return x
+      Just x -> return x
 
   isHrule :: TableRow -> Bool
-  isHrule ([cellfmt], _) = columnType cellfmt `elem` ['_','-','=']
+  isHrule (fs@(_:_), _)
+    | all ((`elem` ['_','-','=']) . columnType) fs = True
   isHrule (_, [RoffTokens ss]) =
     case Foldable.toList ss of
       [TextLine [RoffStr (T.unpack -> [c])]] -> c `elem` ['_','-','=']
       _                     -> False
   isHrule _ = False
-
-  fallback pos = do
-    report $ SkippedContent "TABLE" pos
-    return $ B.para (B.text "TABLE")
 
   columnTypeToAlignment :: Char -> Maybe Alignment
   columnTypeToAlignment c =
@@ -182,8 +198,44 @@ parseTable = do
       'r' -> Just AlignRight
       _   -> Nothing
 
-  toRow = Row nullAttr . map simpleCell
-  toHeaderRow l = [toRow l | not (null l)]
+  -- Match up the data cells in a row with the column formats,
+  -- handling horizontal (@s@) and vertical (@^@) spans.
+  rowEntries :: [CellFormat] -> [Blocks] -> [TblEntry]
+  rowEntries = go []
+    where
+      go acc [] xs = reverse acc ++ map (TblCell 1) xs
+      go acc (f:fs) xs =
+        case columnType f of
+          c | toLower c == 's' ->
+              case acc of
+                (TblCell n b : acc') -> go (TblCell (n + 1) b : acc') fs xs
+                (TblVSpan n : acc')  -> go (TblVSpan (n + 1) : acc') fs xs
+                []                   -> go [TblCell 1 mempty] fs xs
+          '^' -> go (TblVSpan 1 : acc) fs (drop 1 xs)
+          _   -> case xs of
+                   (x:xs') -> go (TblCell 1 x : acc) fs xs'
+                   []      -> go (TblCell 1 mempty : acc) fs []
+
+  -- Convert rows of entries to pandoc rows, computing row spans.
+  toRows :: [[TblEntry]] -> [Row]
+  toRows rs = zipWith mkRow [1..] withCols
+    where
+      withCols = map (snd . mapAccumL (\c e -> (c + entryWidth e, (c, e))) 0) rs
+      entryWidth (TblCell n _) = n
+      entryWidth (TblVSpan n)  = n
+      isVSpanAt c = any (\(c', e) -> c' == c && isVSpan e)
+      isVSpan TblVSpan{} = True
+      isVSpan _          = False
+      mkRow i row = Row nullAttr
+        [ B.cell AlignDefault
+            (RowSpan (1 + length (takeWhile (isVSpanAt c) (drop i withCols))))
+            (ColSpan n) b
+        | (c, TblCell n b) <- row ]
+
+-- | An entry in a table row: either a cell with a column span,
+-- or a continuation of the cell above (with a column span).
+data TblEntry = TblCell Int Blocks
+              | TblVSpan Int
 
 parseNewParagraph :: PandocMonad m => ManParser m Blocks
 parseNewParagraph = do
@@ -214,9 +266,11 @@ mline = msatisfy isTextLine where
   isTextLine _ = False
 
 memptyLine :: PandocMonad m => ManParser m RoffToken
-memptyLine = msatisfy isEmptyLine where
-  isEmptyLine EmptyLine = True
-  isEmptyLine _ = False
+memptyLine = msatisfy isEmptyLine
+
+isEmptyLine :: RoffToken -> Bool
+isEmptyLine EmptyLine = True
+isEmptyLine _ = False
 
 mmacro :: PandocMonad m => T.Text -> ManParser m RoffToken
 mmacro mk = mmacroMatching (== mk)
@@ -266,6 +320,7 @@ linePartsToInlines = go False
   go :: Bool -> [LinePart] -> Inlines
   go _ [] = mempty
   go mono (MacroArg _:xs) = go mono xs -- shouldn't happen
+  go mono (AllMacroArgs _:xs) = go mono xs -- shouldn't happen
   go mono (RoffStr s : RoffStr t : xs) = go mono (RoffStr (s <> t):xs)
   go mono (RoffStr s : xs)
     | mono      = code s <> go mono xs
@@ -329,6 +384,9 @@ handleInlineMacro mname args _pos =
     "MT" -> parseEmailLink args
     "B"  -> parseBold args
     "I"  -> parseItalic args
+    "SB" -> parseBold args -- small bold
+    "SM" -> parseWithFont id args -- small
+    "MR" -> parseManRef args
     "br" -> return linebreak
     "BI" -> parseAlternatingFonts [strong, emph] args
     "IB" -> parseAlternatingFonts [emph, strong] args
@@ -340,28 +398,41 @@ handleInlineMacro mname args _pos =
                    $ map linePartsToInlines args
     "YS" -> return mempty
     "OP" -> case args of
-              (x:ys) -> return $ B.space <> str "[" <> B.space <>
-                         mconcat (extractSpaces strong (linePartsToInlines x) :
-                           map ((B.space <>) . linePartsToInlines) ys)
-                         <> B.space <> str "]"
+              -- option name in bold, arguments in italics:
+              (x:ys) -> return $ str "[" <>
+                         extractSpaces strong (linePartsToInlines x) <>
+                         mconcat (map ((B.space <>) . extractSpaces emph .
+                                        linePartsToInlines) ys)
+                         <> str "]"
               []     -> return mempty
     _ -> mzero
 
-parseBold :: PandocMonad m => [Arg] -> ManParser m Inlines
-parseBold [] = do
+-- | Apply a font to the arguments, or to the next text line if
+-- there are no arguments.
+parseWithFont :: PandocMonad m
+              => (Inlines -> Inlines) -> [Arg] -> ManParser m Inlines
+parseWithFont f [] = do
   TextLine lparts <- mline
-  return $ extractSpaces strong $ linePartsToInlines lparts
-parseBold args = return $
-  extractSpaces strong $
+  return $ extractSpaces f $ linePartsToInlines lparts
+parseWithFont f args = return $
+  extractSpaces f $
   mconcat $ intersperse B.space $ map linePartsToInlines args
 
+parseBold :: PandocMonad m => [Arg] -> ManParser m Inlines
+parseBold = parseWithFont strong
+
 parseItalic :: PandocMonad m => [Arg] -> ManParser m Inlines
-parseItalic [] = do
-  TextLine lparts <- mline
-  return $ extractSpaces emph $ linePartsToInlines lparts
-parseItalic args = return $
-  extractSpaces emph $
-  mconcat $ intersperse B.space $ map linePartsToInlines args
+parseItalic = parseWithFont emph
+
+-- | Parse a man page reference: @.MR topic section [trailing-text]@.
+parseManRef :: PandocMonad m => [Arg] -> ManParser m Inlines
+parseManRef [] = return mempty
+parseManRef (topic:rest) = return $
+  emph (linePartsToInlines topic) <>
+  case rest of
+    []           -> mempty
+    (sec:trail) -> str ("(" <> linePartsToText sec <> ")") <>
+                   mconcat (map linePartsToInlines (take 1 trail))
 
 parseAlternatingFonts :: [Inlines -> Inlines]
                       -> [Arg]
@@ -404,6 +475,7 @@ parseCodeBlock = try $ do
     tok <- mtoken
     case tok of
       ControlLine "PP" _ _ -> return $ Just "" -- .PP sometimes used for blank line
+      ControlLine "br" _ _ -> return Nothing -- no-op in no-fill mode
       ControlLine mname args pos ->
         (Just . query getText <$> handleInlineMacro mname args pos) <|>
           do report $ SkippedContent ("." <> mname) pos
@@ -471,15 +543,18 @@ listItem mbListType = try $ do
     (arg1 : _)  -> do
       let cs = linePartsToText arg1
       let cs' = if not (T.any (== '.') cs || T.any (== ')') cs) then cs <> "." else cs
-      let lt = case P.runParser anyOrderedListMarker defaultParserState
-                     "list marker" cs' of
+      let isBullet = cs == "\183" || cs == "-" || cs == "*" || cs == "+"
+      let lt = case P.runParser (anyOrderedListMarker <* P.eof)
+                     defaultParserState "list marker" cs' of
                   Right (start, listtype, listdelim)
                     | cs == cs' -> Ordered (start, listtype, listdelim)
-                    | otherwise -> Ordered (start, listtype, DefaultDelim)
-                  Left _
-                    | cs == "\183" || cs == "-" || cs == "*" || cs == "+"
-                                   -> Bullet
-                    | otherwise    -> Definition cs
+                    -- without a delimiter, only treat numbers as
+                    -- list markers; a single letter is more likely
+                    -- to be a term:
+                    | listtype == Decimal
+                                -> Ordered (start, listtype, DefaultDelim)
+                  _ | isBullet  -> Bullet
+                    | otherwise -> Definition cs
       guard $ listTypeMatches mbListType lt
       skipMany memptyLine
       inls <- option mempty parseInlines
@@ -506,7 +581,7 @@ continuation =
   <|> (notFollowedBy (mmacroMatching
                       (`elem` ["TP","IP","LP","P","PP","HP",
                                "RE","RS","SH","SS","SV","YS","TH",
-                               "TQ","YS","AT","DT","OP","PD","UC"]))
+                               "TQ","AT","DT","OP","PD","UC"]))
                                 *> parseBlock)
 
 definitionListItem :: PandocMonad m
@@ -535,7 +610,9 @@ parseLink args = do
   let url = case args of
               [] -> ""
               (x:_) -> linePartsToText x
-  return $ link url "" contents <>
+  -- if there is no link text, the URL is displayed:
+  let contents' = if null contents then str url else contents
+  return $ link url "" contents' <>
     case endargs of
       []    -> mempty
       (x:_) -> linePartsToInlines x
@@ -544,10 +621,13 @@ parseEmailLink :: PandocMonad m => [Arg] -> ManParser m Inlines
 parseEmailLink args = do
   contents <- mconcat <$> many lineInl
   ControlLine _ endargs _ <- mmacro "ME"
-  let url = case args of
-              [] -> ""
-              (x:_) -> "mailto:" <> linePartsToText x
-  return $ link url "" contents <>
+  let address = case args of
+                  [] -> ""
+                  (x:_) -> linePartsToText x
+  -- if there is no link text, the address is displayed:
+  let contents' = if null contents then str address else contents
+  let url = if T.null address then "" else "mailto:" <> address
+  return $ link url "" contents' <>
     case endargs of
       []    -> mempty
       (x:_) -> linePartsToInlines x

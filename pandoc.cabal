@@ -1,6 +1,6 @@
 cabal-version:   2.4
 name:            pandoc
-version:         3.12.1
+version:         3.14
 build-type:      Simple
 license:         GPL-2.0-or-later
 license-file:    COPYING.md
@@ -17,18 +17,19 @@ description:     Pandoc is a Haskell library for converting from one markup
                  .
                  - light markup formats (many variants of Markdown,
                    reStructuredText, AsciiDoc, Org-mode, Muse, Textile,
-                   txt2tags, djot)
-                 - HTML formats (HTML 4 and 5)
+                   txt2tags, djot, bbcode)
+                 - HTML formats (HTML 4 and 5, chunked HTML)
                  - Ebook formats (EPUB v2 and v3, FB2)
                  - Documentation formats (GNU TexInfo, Haddock, Vimdoc)
-                 - Roff formats (man, ms)
+                 - Roff formats (man, ms, mdoc)
                  - TeX formats (LaTeX, ConTeXt)
                  - Typst
+                 - ANSI-formatted text
                  - XML formats (DocBook 4 and 5, JATS, TEI Simple, OpenDocument)
                  - Outline formats (OPML)
                  - Bibliography formats (BibTeX, BibLaTeX, CSL JSON, CSL YAML,
                    RIS)
-                 - Word processor formats (Docx, RTF, ODT)
+                 - Word processor formats (Docx, RTF, ODT, FODT)
                  - Interactive notebook formats (Jupyter notebook ipynb)
                  - Page layout formats (InDesign ICML)
                  - Wiki markup formats (MediaWiki, DokuWiki, TikiWiki, TWiki,
@@ -36,6 +37,8 @@ description:     Pandoc is a Haskell library for converting from one markup
                  - Slide show formats (LaTeX Beamer, PowerPoint, Slidy,
                    reveal.js, Slideous, S5, DZSlides)
                  - Data formats (CSV and TSV tables, Excel spreadsheets)
+                 - Serialization formats (Haskell, JSON, or XML representation
+                   of the AST)
                  - PDF (via external programs such as pdflatex or wkhtmltopdf)
                  .
                  Pandoc can convert mathematical content in documents
@@ -227,6 +230,12 @@ extra-source-files:
                  test/command/11113.docx
                  test/command/11689.docx
                  test/command/11833.docx
+                 test/command/11944.docx
+                 test/command/11989.docx
+                 test/command/11991.docx
+                 test/command/11988.docx
+                 test/command/9222.docx
+                 test/command/9183.docx
                  test/command/11942.js
                  test/command/biblio.bib
                  test/command/averroes.bib
@@ -243,6 +252,9 @@ extra-source-files:
                  test/command/chap2/spider.png
                  test/command/chap1/text.md
                  test/command/chap2/text.md
+                 test/command/defaults-metadata-order-parent.yaml
+                 test/command/defaults-metadata-order.json
+                 test/command/defaults-metadata-order.yaml
                  test/command/defaults1.yaml
                  test/command/defaults2.yaml
                  test/command/defaults3.yaml
@@ -270,6 +282,9 @@ extra-source-files:
                  test/command/3510-export.latex
                  test/command/3510-src.hs
                  test/command/3971b.tex
+                 test/command/man-so-defs.man
+                 test/command/man-so-loop.man
+                 test/command/man-uses-defs.man
                  test/command/5876.yaml
                  test/command/5876/metadata/5876.yaml
                  test/command/5876/metadata/command/5876.yaml
@@ -287,6 +302,13 @@ extra-source-files:
                  test/command/11888/section1/lab.md
                  test/command/11888/section2/lab.md
                  test/command/11888/section3/lab.md
+                 test/command/12001/note/doc.md
+                 test/command/12001/grid/doc.md
+                 test/command/12001/next/doc.md
+                 test/command/12087/sub/a.rst
+                 test/command/12087/sub/b.rst
+                 test/command/12087/sub/a.org
+                 test/command/12087/sub/b.org
                  test/asciidoc-reader.adoc
                  test/asciidoc-reader.native
                  test/asciidoc-reader-include.rb
@@ -444,8 +466,8 @@ extra-source-files:
                  test/pptx/*.pptx
                  test/pptx/**/*.pptx
                  test/pptx/**/*.native
-                 test/pptx-reader/basic.pptx
-                 test/pptx-reader/basic.native
+                 test/pptx-reader/*.pptx
+                 test/pptx-reader/*.native
                  test/ipynb/*.native
                  test/ipynb/*.in.native
                  test/ipynb/*.out.native
@@ -538,54 +560,55 @@ library
                  blaze-markup          >= 0.8      && < 0.9,
                  bytestring            >= 0.9      && < 0.13,
                  case-insensitive      >= 1.2      && < 1.3,
-                 citeproc              >= 0.14.1   && < 0.15,
-                 commonmark            >= 0.3.1    && < 0.4,
-                 commonmark-extensions >= 0.2.7.3  && < 0.3,
+                 citeproc              >= 0.14.2   && < 0.15,
+                 commonmark            >= 0.3.2    && < 0.4,
+                 commonmark-extensions >= 0.2.8    && < 0.3,
                  commonmark-pandoc     >= 0.3.0.2  && < 0.4,
                  containers            >= 0.6.0.1  && < 0.9,
-                 crypton               >= 0.30     && < 2.1,
+                 crypton               >= 1.0      && < 2.4,
                  data-default          >= 0.4      && < 0.9,
                  deepseq               >= 1.3      && < 1.6,
                  directory             >= 1.2.5    && < 1.4,
                  doclayout             >= 0.6      && < 0.7,
-                 doctemplates          >= 0.11.1   && < 0.12,
-                 emojis                >= 0.1.5    && < 0.2,
+                 doctemplates          >= 0.12     && < 0.13,
+                 emojis                >= 0.1.6    && < 0.2,
                  exceptions            >= 0.8      && < 0.11,
                  file-embed            >= 0.0      && < 0.1,
                  filepath              >= 1.1      && < 1.6,
-                 gridtables            >= 0.1      && < 0.2,
+                 gridtables            >= 0.1.1.1  && < 0.2,
                  haddock-library       >= 1.10     && < 1.12,
                  http-types            >= 0.8      && < 0.13,
-                 ipynb                 >= 0.2      && < 0.3,
+                 ipynb                 >= 0.3      && < 0.4,
                  jira-wiki-markup      >= 1.5.1    && < 1.6,
                  mime-types            >= 0.1.1    && < 0.2,
                  mtl                   >= 2.3      && < 2.4,
                  network-uri           >= 2.6      && < 2.8,
-                 pandoc-types          >= 1.23.1.2 && < 1.24,
+                 insert-ordered-containers >= 0.4  && < 0.5,
+                 pandoc-types          >= 1.24     && < 1.25,
                  parsec                >= 3.1      && < 3.2,
                  process               >= 1.2.3    && < 1.7,
                  random                >= 1.2      && < 1.4,
                  safe                  >= 0.3.18   && < 0.4,
                  scientific            >= 0.3      && < 0.4,
-                 skylighting           >= 0.15     && < 0.16,
-                 skylighting-core      >= 0.15     && < 0.16,
+                 skylighting           >= 0.16     && < 0.17,
+                 skylighting-core      >= 0.16     && < 0.17,
                  split                 >= 0.2      && < 0.3,
                  syb                   >= 0.1      && < 0.8,
                  tagsoup               >= 0.14.6   && < 0.15,
                  temporary             >= 1.1      && < 1.4,
-                 texmath               >= 0.13.3.1 && < 0.14,
+                 texmath               >= 0.13.3.5 && < 0.14,
                  text                  >= 2.0      && < 2.2,
                  text-conversions      >= 0.3      && < 0.4,
                  time                  >= 1.5      && < 1.17,
                  unicode-collation     >= 0.1.1    && < 0.2,
                  unicode-data          >= 0.6      && < 0.10,
                  unicode-transforms    >= 0.3      && < 0.5,
-                 yaml                  >= 0.11     && < 0.12,
-                 libyaml               >= 0.1.4    && < 0.2,
+                 yamlet                >= 1.0.0.1  && < 1.1,
+                 yamlet-aeson          >= 1.0.0.1  && < 1.1,
                  zip-archive           >= 0.5      && < 0.6,
                  zlib                  >= 0.6      && < 0.8,
                  xml                   >= 1.3.12   && < 1.4,
-                 typst                 >= 0.12     && < 0.13,
+                 typst                 >= 0.12.1   && < 0.13,
                  vector                >= 0.12     && < 0.14,
                  djot                  >= 0.1.4.3  && < 0.2,
                  asciidoc              >= 0.1.1    && < 0.2
@@ -599,11 +622,11 @@ library
      cpp-options:   -DPANDOC_HTTP_SUPPORT
      build-depends:
                  crypton-connection    >= 0.3.1    && < 0.5,
-                 crypton-x509-system   >= 1.6.7    && < 1.10,
+                 crypton-x509-system   >= 1.6.7    && < 1.11,
                  http-client           >= 0.4.30   && < 0.8,
                  http-client-tls       >= 0.2.4    && < 0.5,
                  network               >= 2.6      && < 3.3,
-                 tls                   >= 2.0.1    && < 2.5
+                 tls                   >= 2.0.1    && < 2.7
   hs-source-dirs:  src
 
   exposed-modules: Text.Pandoc,
@@ -759,6 +782,7 @@ library
                    Text.Pandoc.Readers.Docx.Symbols,
                    Text.Pandoc.Readers.Docx.Fields,
                    Text.Pandoc.Readers.OOXML.Shared,
+                   Text.Pandoc.Readers.OOXML.Charts,
                    Text.Pandoc.Readers.Pptx.Parse,
                    Text.Pandoc.Readers.Pptx.Shapes,
                    Text.Pandoc.Readers.Pptx.Slides,
@@ -855,12 +879,12 @@ test-suite test-pandoc
                   Diff              >= 0.2     && < 2.1,
                   Glob              >= 0.7     && < 0.11,
                   bytestring        >= 0.9     && < 0.13,
-                  containers        >= 0.4.2.1 && < 0.9,
                   directory         >= 1.2.5   && < 1.4,
-                  doctemplates      >= 0.11.1  && < 0.12,
+                  doctemplates      >= 0.12    && < 0.13,
                   filepath          >= 1.1     && < 1.6,
                   mtl               >= 2.2     && < 2.4,
-                  pandoc-types      >= 1.23.1  && < 1.24,
+                  insert-ordered-containers >= 0.4 && < 0.5,
+                  pandoc-types      >= 1.24    && < 1.25,
                   process           >= 1.2.3   && < 1.7,
                   tasty             >= 0.11    && < 1.6,
                   tasty-golden      >= 2.3     && < 2.4,
@@ -877,6 +901,7 @@ test-suite test-pandoc
                   Tests.Helpers
                   Tests.Shared
                   Tests.MediaBag
+                  Tests.Data
                   Tests.XML
                   Tests.ImageSize
                   Tests.Readers.LaTeX
@@ -944,7 +969,7 @@ benchmark benchmark-pandoc
   main-is:         benchmark-pandoc.hs
   hs-source-dirs:  benchmark
   build-depends:   bytestring,
-                   tasty-bench >= 0.4     && <= 0.5,
+                   tasty-bench >= 0.4     && <= 0.6,
                    mtl         >= 2.2     && < 2.4,
                    text        >= 2.0     && < 2.2,
                    temporary,

@@ -74,18 +74,21 @@ data ReaderState
                  , styleTrace       :: [Style]
                    -- | Keeps track of the current depth in nested lists
                  , currentListLevel :: ListLevel
-                   -- | Keeps track of the previous list start counters,
-                   -- so whenever a new list continues numbering,
-                   -- we know what number to start from.
-                   -- If  list does not continue numbering, the counter
-                   -- is being reset.
-                 , listContinuationStartCounters :: M.Map ListLevel Int
+                   -- | Keeps track of the previous list start counters
+                   -- for each list style and level, so whenever a new
+                   -- list continues numbering, we know what number to
+                   -- start from. The counters for deeper levels are
+                   -- reset whenever a new list item starts.
+                 , listContinuationStartCounters
+                     :: M.Map (Maybe StyleName, ListLevel) Int
                    -- | Lists may provide their own style, but they don't have
                    -- to. If they do not, the style of a parent list may be used
                    -- or even a default list style from the paragraph style.
                    -- This value keeps track of the closest list style there
                    -- currently is.
                  , currentListStyle :: Maybe ListStyle
+                   -- | The name of 'currentListStyle', if known.
+                 , currentListStyleName :: Maybe StyleName
                    -- | A map from internal anchor names to "pretty" ones.
                    -- The mapping is a purely cosmetic one.
                  , bookmarkAnchors  :: M.Map Anchor Anchor
@@ -98,13 +101,16 @@ data ReaderState
                  , envMedia         :: Media
                    -- | Hold binary resources used in the document
                  , odtMediaBag      :: MediaBag
+                   -- | Whether to record named styles in @custom-style@
+                   -- attributes (the @styles@ extension)
+                 , keepStyles       :: Bool
                  }
   deriving ( Show )
 
-readerState :: Styles -> [(FilePath, B.ByteString)] -> ReaderState
-readerState styles media =
-  ReaderState styles [] 0 M.empty Nothing M.empty Set.empty
-              (M.fromList media) mempty
+readerState :: Bool -> Styles -> [(FilePath, B.ByteString)] -> ReaderState
+readerState keepStyles' styles media =
+  ReaderState styles [] 0 M.empty Nothing Nothing M.empty Set.empty
+              (M.fromList media) mempty keepStyles'
 
 --
 pushStyle'  :: Style -> ReaderState -> ReaderState
@@ -120,9 +126,20 @@ modifyListLevel :: (ListLevel -> ListLevel) -> (ReaderState -> ReaderState)
 modifyListLevel f state = state { currentListLevel = f (currentListLevel state) }
 
 --
-modifyListContinuationStartCounter :: ListLevel -> Int -> (ReaderState -> ReaderState)
-modifyListContinuationStartCounter listLevel count state =
-    state { listContinuationStartCounters = M.insert listLevel count (listContinuationStartCounters state) }
+modifyListContinuationStartCounter :: Maybe StyleName -> ListLevel -> Int
+                                   -> (ReaderState -> ReaderState)
+modifyListContinuationStartCounter mStyleName listLevel count state =
+    state { listContinuationStartCounters =
+              M.insert (mStyleName, listLevel) count
+                (listContinuationStartCounters state) }
+
+-- | Reset the counters of all list levels deeper than the given one.
+resetDeeperListContinuationStartCounters :: ListLevel
+                                         -> (ReaderState -> ReaderState)
+resetDeeperListContinuationStartCounters listLevel state =
+    state { listContinuationStartCounters =
+              M.filterWithKey (\(_, lvl) _ -> lvl <= listLevel)
+                (listContinuationStartCounters state) }
 
 --
 shiftListLevel :: ListLevel -> (ReaderState -> ReaderState)
@@ -169,11 +186,13 @@ lookupListStyle :: StyleName -> ODTReader ListStyle
 lookupListStyle name = getStyles >>= fromMaybeF . lookupListStyleByName name
 
 --
-switchCurrentListStyle :: Maybe ListStyle -> ODTReader (Maybe ListStyle)
+switchCurrentListStyle :: Maybe (StyleName, ListStyle)
+                       -> ODTReader (Maybe (StyleName, ListStyle))
 switchCurrentListStyle mListStyle = do
   state <- getExtraState
-  setExtraState $ state { currentListStyle = mListStyle }
-  return $ currentListStyle state
+  setExtraState $ state { currentListStyle = snd <$> mListStyle
+                        , currentListStyleName = fst <$> mListStyle }
+  return $ (,) <$> currentListStyleName state <*> currentListStyle state
 
 --
 pushStyle :: Style -> ODTReader ()
@@ -188,9 +207,10 @@ getCurrentListLevel :: ODTReader ListLevel
 getCurrentListLevel = currentListLevel <$> getExtraState
 
 --
-getPreviousListStartCounter :: ListLevel -> ODTReader Int
-getPreviousListStartCounter listLevel =
-  M.findWithDefault 0 listLevel . listContinuationStartCounters
+getPreviousListStartCounter :: Maybe StyleName -> ListLevel
+                            -> ODTReader (Maybe Int)
+getPreviousListStartCounter mStyleName listLevel =
+  M.lookup (mStyleName, listLevel) . listContinuationStartCounters
     <$> getExtraState
 
 --
@@ -253,9 +273,61 @@ readStyleByName = do
   style <- getStyleByName name
   return (name, style)
 
---
-withNewStyle :: ODTReader Inlines -> ODTReader Inlines
-withNewStyle reader = do
+-- | With the @styles@ extension, the name (as shown to the user) of the
+-- named style that the current element is an instance of, unless the
+-- first argument says to ignore it. If the element's style is an automatic
+-- one, its named parent is used. A style that is not defined at all is
+-- taken to be a named one, since automatic styles are always defined.
+getCustomStyle :: (StyleName -> Bool) -> ODTReader (Maybe T.Text)
+getCustomStyle ignored = do
+  keep <- keepStyles <$> getExtraState
+  if not keep
+     then return Nothing
+     else do
+       fName  <- tryC (findAttr NsText "style-name")
+       styles <- getStyles
+       return $ case fName of
+         Right name
+           | Just (name', mbStyle) <- lookupNamedStyle name styles
+           , not (ignored name')
+           -> Just (styleUIName name' mbStyle)
+         _ -> Nothing
+
+customStyleAttr :: T.Text -> Attr
+customStyleAttr sty = ("", [], [("custom-style", sty)])
+
+-- | Paragraph styles not recorded with the @styles@ extension: the
+-- default style, the default styles of table cells, and styles that
+-- pandoc interprets itself.
+ignoredParaStyle :: StyleName -> Bool
+ignoredParaStyle name = name `elem` [ "Standard"
+                                    , "Table_20_Contents"
+                                    , "Table_20_Heading"
+                                    ] || isTableCaptionStyle name
+
+-- | Character styles not recorded with the @styles@ extension.
+ignoredCharStyle :: StyleName -> Bool
+ignoredCharStyle name = name `elem` [ "Internet_20_link"
+                                    , "Visited_20_Internet_20_Link"
+                                    , "Emphasis"
+                                    , "Strong_20_Emphasis"
+                                    ] || isCodeStyle name
+
+isCodeStyle :: StyleName -> Bool
+isCodeStyle "Source_Text" = True
+isCodeStyle "Source_20_Text" = True
+isCodeStyle _             = False
+
+isTableCaptionStyle :: StyleName -> Bool
+isTableCaptionStyle "Table" = True
+isTableCaptionStyle _       = False
+
+-- | Apply the text formatting of the current element's style. If the
+-- first argument is 'True', the formatting of a named (non-automatic)
+-- style is not applied, since it is recorded in a @custom-style@
+-- attribute instead; the direct formatting of an automatic style still is.
+withNewStyle :: Bool -> ODTReader Inlines -> ODTReader Inlines
+withNewStyle styleRecorded reader = do
   fStyle <- tryC readStyleByName
   case fStyle of
     Right (styleName, _) | isCodeStyle styleName ->
@@ -264,18 +336,15 @@ withNewStyle reader = do
       | Just textProps <- textProperties (styleProperties style) -> do
           state <- getExtraState
           let mFamily  = styleFamily style
-              modifier = modifierFromStyleDiff (state, textProps, mFamily)
+              modifier
+                | styleRecorded && not (styleAutomatic style) = id
+                | otherwise = modifierFromStyleDiff (state, textProps, mFamily)
           pushStyle style
           inlines <- reader
           popStyle
           return $ modifier inlines
     _ -> reader
   where
-    isCodeStyle :: StyleName -> Bool
-    isCodeStyle "Source_Text" = True
-    isCodeStyle "Source_20_Text" = True
-    isCodeStyle _             = False
-
     inlineCode :: Inlines -> Inlines
     inlineCode = code . stringifyInlines
 
@@ -370,9 +439,6 @@ constructPara reader = do
       listLevel <- getCurrentListLevel
       getParaModifier listLevel props <$> reader
   where
-    isTableCaptionStyle :: StyleName -> Bool
-    isTableCaptionStyle "Table" = True
-    isTableCaptionStyle _       = False
     tableCaptionP b = divWith ("", ["caption"], []) b
 
 type ListConstructor = [Blocks] -> Blocks
@@ -415,22 +481,28 @@ constructList :: ODTReader [Blocks] -> ODTReader Blocks
 constructList reader = do
   modifyExtraState (shiftListLevel 1)
   listLevel                    <- getCurrentListLevel
-  listContinuationStartCounter <- getPreviousListStartCounter listLevel
   fStyleName                   <- tryC (findAttr NsText "style-name")
   fContNumbering               <- tryC (findAttr NsText "continue-numbering")
+  inheritedStyleName           <- currentListStyleName <$> getExtraState
+
+  -- Numbering is continued from the previous list with the same
+  -- list style (and level), if there is one:
+  let mStyleName = either (const inheritedStyleName) Just fStyleName
+  listContinuationStartCounter <- getPreviousListStartCounter mStyleName
+                                    listLevel
 
   let continueNumbering = fContNumbering == Right "true"
 
       startNumForListLevelStyle mListLevelStyle
-        | continueNumbering      = listContinuationStartCounter
-        | isJust mListLevelStyle = listItemStart (fromJust mListLevelStyle)
-        | otherwise              = 1
+        | continueNumbering
+        , Just n <- listContinuationStartCounter = n
+        | otherwise = maybe 1 listItemStart mListLevelStyle
 
       constructWith startNum constructor = do
         items <- reader
         modifyExtraState (shiftListLevel (-1))
-        modifyExtraState (modifyListContinuationStartCounter listLevel
-                           (startNum + length items))
+        modifyExtraState (modifyListContinuationStartCounter mStyleName
+                           listLevel (startNum + length items))
         return $ constructor items
 
       constructOrderedList =
@@ -449,7 +521,8 @@ constructList reader = do
         Right listStyle ->
           case getListLevelStyle listLevel listStyle of
             Just listLevelStyle -> do
-              oldListStyle <- switchCurrentListStyle (Just listStyle)
+              oldListStyle <- switchCurrentListStyle
+                                (Just (styleName, listStyle))
               blocks       <- constructListWith listLevelStyle
               _            <- switchCurrentListStyle oldListStyle
               return blocks
@@ -541,8 +614,14 @@ read_tab          = matchingElement NsText "tab"
                     $ return space
 --
 read_span        :: InlineMatcher
-read_span         = matchingElement NsText "span"
-                    $ withNewStyle matchInlineContent
+read_span         = matchingElement NsText "span" $ do
+                      mbCustom <- getCustomStyle ignoredCharStyle
+                      inlines  <- withNewStyle (isJust mbCustom)
+                                    matchInlineContent
+                      return $ case mbCustom of
+                        Just sty | not (null inlines)
+                          -> spanWith (customStyleAttr sty) inlines
+                        _ -> inlines
 
 -- | ODF wraps inline content in a few elements that carry nothing but
 -- metadata: @text:meta@ holds RDFa annotations, @text:meta-field@ marks
@@ -594,13 +673,27 @@ fieldElements     =
 
 --
 read_paragraph   :: Matcher CombiningBlocks
-read_paragraph    = matchingElement NsText "p" $ fmap CombiningBlocks $ do
-                      fStyle <- tryC readStyleByName
-                      case fStyle of
-                        Right style | isPreformattedStyle style ->
-                          codeBlock . stringifyInlines <$> matchInlineContent
-                        _ ->
-                          constructPara (para <$> withNewStyle matchInlineContent)
+read_paragraph    = read_paragraph' True
+
+-- | Read a paragraph. If the argument is 'True' and the @styles@ extension
+-- is enabled, a paragraph with a named style (other than one of the
+-- 'ignoredParaStyle's) is wrapped in a Div with a @custom-style@
+-- attribute. This is not done for the paragraphs of list items, which
+-- would make every list loose.
+read_paragraph'  :: Bool -> Matcher CombiningBlocks
+read_paragraph' recordStyle = matchingElement NsText "p" $ fmap CombiningBlocks $ do
+                      fStyle    <- tryC readStyleByName
+                      listLevel <- getCurrentListLevel
+                      mbCustom  <- if recordStyle && listLevel == 0
+                                      then getCustomStyle ignoredParaStyle
+                                      else return Nothing
+                      maybe id (divWith . customStyleAttr) mbCustom <$>
+                        case fStyle of
+                          Right style | isPreformattedStyle style ->
+                            codeBlock . stringifyInlines <$> matchInlineContent
+                          _ ->
+                            constructPara (para <$> withNewStyle (isJust mbCustom)
+                                                      matchInlineContent)
                     where
                       isPreformattedStyle :: (StyleName, Style) -> Bool
                       isPreformattedStyle ("Preformatted_20_Text", _) = True
@@ -657,7 +750,11 @@ read_header       = matchingElement NsText "h" $ do
   level    <- readAttrWithDefault NsText "outline-level" 1
   children <- matchInlineContent
   anchor   <- getHeaderAnchor children
-  let idAttr = (anchor, [], []) -- no classes, no key-value pairs
+  -- with the styles extension, record any style other than the
+  -- standard one for the heading's level
+  mbCustom <- getCustomStyle (\name -> name == "Heading_20_" <> tshow level
+                                    || name == "Heading")
+  let idAttr = (anchor, [], maybe [] (\sty -> [("custom-style", sty)]) mbCustom)
   return $ CombiningBlocks $ headerWith idAttr level children
 
 ----------------------
@@ -681,8 +778,14 @@ read_list_header  = read_list_element "list-header"
 
 read_list_element               :: ElementName -> Matcher [Blocks]
 read_list_element listElement   = matchingElement NsText listElement
-                                  $ compactify . (:[])
-                                  <$> matchBlockContent
+                                  $ do
+                                    -- a new item restarts the numbering
+                                    -- of nested lists:
+                                    listLevel <- getCurrentListLevel
+                                    modifyExtraState
+                                      (resetDeeperListContinuationStartCounters
+                                        listLevel)
+                                    compactify . (:[]) <$> matchBlockContent
 
 ----------------------
 -- Sections
@@ -976,7 +1079,9 @@ addMathMLNamespace el =
 
 read_frame_text_box :: XML.Element -> ODTReader (FirstMatch Inlines)
 read_frame_text_box box = do
-  paragraphs <- executeIn box (matchSmushedChildBlocks' [ read_paragraph ])
+  -- caption paragraphs must not be wrapped in Divs (see
+  -- 'read_img_with_caption')
+  paragraphs <- executeIn box (matchSmushedChildBlocks' [ read_paragraph' False ])
   return $ read_img_with_caption $ toList paragraphs
 
 read_img_with_caption :: [Block] -> FirstMatch Inlines

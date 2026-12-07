@@ -16,7 +16,8 @@ Conversion of 'Pandoc' documents to OpenDocument XML.
 module Text.Pandoc.Writers.OpenDocument ( writeOpenDocument ) where
 import Control.Monad (unless, liftM, when)
 import Control.Monad.State.Strict ( StateT(..), modify, gets, lift )
-import Data.Char (chr, isDigit)
+import Data.Char (chr, isDigit, isLetter, isMark, ord)
+import Numeric (showHex)
 import Data.List (sortOn, sortBy)
 import qualified Data.List as L
 import qualified Data.Map as Map
@@ -32,8 +33,7 @@ import qualified Text.Pandoc.Builder as B
 import Text.Pandoc.Logging
 import Text.Pandoc.Options
 import Text.DocLayout hiding (link)
-import Text.Pandoc.Shared (linesToPara, tshow, blocksToInlines)
-import Text.Pandoc.Templates (renderTemplate)
+import Text.Pandoc.Shared (linesToPara, plainToPara, tshow, blocksToInlines)
 import qualified Text.Pandoc.Translations as Term (Term(Figure, Table))
 import Text.Pandoc.Walk
 import Text.Pandoc.Writers.Math
@@ -43,11 +43,6 @@ import Text.Pandoc.XML
 import Text.Printf (printf)
 import Text.Pandoc.Highlighting (highlight)
 import Skylighting (FormatOptions(..), SourceLine, Token)
-
--- | Auxiliary function to convert Plain block to Para.
-plainToPara :: Block -> Block
-plainToPara (Plain x) = Para x
-plainToPara x         = x
 
 -- Names of predefined styles in the reference.odt; see data/odt/styles.xml.
 defaultBulletListStyleName, defaultNumberedListStyleName :: Text
@@ -302,9 +297,6 @@ handleSpaces s = case T.uncons s of
 writeOpenDocument :: PandocMonad m => WriterOptions -> Pandoc -> m Text
 writeOpenDocument opts (Pandoc meta blocks) = do
   setupTranslations meta
-  let colwidth = if writerWrapText opts == WrapAuto
-                    then Just $ writerColumns opts
-                    else Nothing
   -- The abstract is the one template field that takes block-level
   -- content, so it is rendered separately; everything else in the
   -- metadata goes in a context where only inlines are allowed.
@@ -358,10 +350,7 @@ writeOpenDocument opts (Pandoc meta blocks) = do
                     then id
                     else defField "abstract" abstract)
               $ metadata
-  return $ render colwidth $
-    case writerTemplate opts of
-       Nothing  -> body
-       Just tpl -> renderTemplate tpl context
+  return $ renderWithTemplate opts context body
 
 withParagraphStyle :: PandocMonad m
                    => WriterOptions -> Text -> [Block] -> OD m (Doc Text)
@@ -562,7 +551,7 @@ blockToOpenDocument o = \case
         let (ident,_,kvs) = attr
             i = withDirFromAttr attr $ withLangFromAttr attr $
                 case lookup "custom-style" kvs of
-                  Just sty -> withParagraphStyle o sty s
+                  Just sty -> withParagraphStyle o (encodeStyleName sty) s
                   _        -> blocksToOpenDocument o s
             mkBookmarkedDiv = inTags False "text:section" [("text:name", ident)]
         if T.null ident
@@ -844,7 +833,7 @@ inlineToOpenDocument o ils
         let (ident,_,kvs) = attr
             i = maybe id (\sty ->
                            fmap (inTags False "text:span"
-                                  [ ("text:style-name", sty) ]))
+                                  [ ("text:style-name", encodeStyleName sty) ]))
                   (lookup "custom-style" kvs) .
                  withLangFromAttr attr $ inlinesToOpenDocument o xs
             mkBookmarkedSpan b =
@@ -1024,6 +1013,21 @@ getDirAttrs = do
                         ("fo:text-align", "right")]
       Just LTR -> [("style:writing-mode", "lr-tb"),
                         ("fo:text-align", "left")]
+
+-- | Encode a style name as LibreOffice does: characters not allowed
+-- in an XML name are replaced by their code point in hex between
+-- underscores, so that, e.g., @Text body@ becomes @Text_20_body@.
+encodeStyleName :: Text -> Text
+encodeStyleName t = case T.uncons t of
+  Nothing      -> t
+  Just (c, cs) -> enc isStartChar c <> T.concatMap (enc isNameChar) cs
+  where
+    enc ok c
+      | ok c      = T.singleton c
+      | otherwise = "_" <> T.pack (showHex (ord c) "") <> "_"
+    isStartChar c = isLetter c || c == '_'
+    isNameChar c  = isStartChar c || isDigit c || isMark c
+                    || c == '-' || c == '.'
 
 -- | Adjust a named paragraph style for the current writing direction.
 -- When a direction is active, an automatic style derived from the

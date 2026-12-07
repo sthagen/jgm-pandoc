@@ -24,6 +24,7 @@ import Data.Char (isDigit, isHexDigit, isSpace, toUpper, isAlphaNum,
                                   DashPunctuation, OtherSymbol))
 import Data.List (elemIndex, partition, sort, transpose)
 import qualified Data.Map as M
+import qualified Text.Pandoc.MetaFields as MF
 import Data.Maybe (fromMaybe, maybeToList, isJust, isNothing, catMaybes)
 import Data.Sequence (ViewR (..), viewr)
 import qualified Data.Set as Set
@@ -153,11 +154,10 @@ metaFromDefList ds meta = adjustAuthors $ foldr f meta ds
                                 MetaInlines ils
            _ -> setMeta (T.toLower (stringifyInlines k)) $
                   mconcat $ map fromList v
-       adjustAuthors (Meta metamap) = Meta $ M.adjust splitAuthors "author"
-                                           $ M.mapKeys (\k ->
-                                                 if k == "authors"
-                                                    then "author"
-                                                    else k) metamap
+       adjustAuthors (Meta metamap) = Meta $ MF.alter (fmap splitAuthors) "author"
+                                           $ MF.fromList
+                                           [ (if k == "authors" then "author" else k, v)
+                                           | (k, v) <- MF.toList metamap ]
        splitAuthors (MetaInlines xs)  = MetaList $ map MetaInlines
                                                  $ splitAuthors' xs
        splitAuthors x                 = x
@@ -393,6 +393,7 @@ optionListItem = try $ do
   bodyElements <- do
     raw <- option "" indentedBlock
     parseFromString' parseBlocks $ (rawfirst <> raw) <> "\n\n"
+  guard (not (null bodyElements))
   optional blanklines
   pure (B.code opts, [bodyElements])
 
@@ -554,25 +555,22 @@ hrule = try $ do
 -- code blocks
 --
 
--- read a line indented by a given string
-indentedLine :: (HasReaderOptions st, Monad m)
-             => Int -> ParsecT Sources st m Text
-indentedLine indents = try $ do
-  lookAhead spaceChar
-  gobbleAtMostSpaces indents
-  anyLine
-
 -- one or more indented lines, possibly separated by blank lines.
--- any amount of indentation will work.
+-- any amount of indentation will work; the minimum indentation
+-- is stripped from all lines (#12071).
 indentedBlock :: (HasReaderOptions st, Monad m)
               => ParsecT Sources st m Text
 indentedBlock = try $ do
-  indents <- length <$> lookAhead (many1 spaceChar)
+  lookAhead spaceChar
   lns <- many1 $ try $ do b <- option "" blanklines
-                          l <- indentedLine indents
-                          return (b <> l)
+                          lookAhead spaceChar
+                          n <- gobbleAtMostSpaces maxBound
+                          l <- anyLine
+                          return (b, n, l)
   optional blanklines
-  return $ T.unlines lns
+  let minIndent = minimum [n | (_, n, _) <- lns]
+  return $ T.unlines
+    [b <> T.replicate (n - minIndent) " " <> l | (b, n, l) <- lns]
 
 quotedBlock :: Monad m => ParsecT Sources st m Text
 quotedBlock = try $ do
@@ -1570,6 +1568,7 @@ table = compactifyTable <$>
 inline :: PandocMonad m => RSTParser m Inlines
 inline =
   (note          -- can start with whitespace, so try before ws
+    <|> quotedSymbol
     <|> do notAfterString >>= guard
            (link <|> inlineAnchor <|> strong <|> emph)
     <|> code
@@ -1599,8 +1598,11 @@ escapedChar = do c <- escaped anyChar
                       unless (canPrecedeOpener c) updateLastStrPos
                       return $ B.str $ T.singleton c
 
+-- Characters that may precede an inline markup start-string: the ASCII
+-- characters - : / ' " < ( [ { and similar non-ASCII punctuation.
 canPrecedeOpener :: Char -> Bool
 canPrecedeOpener c =
+  c == ':' || c == '/' || c == '\'' || c == '"' || c == '<' ||
   generalCategory c `elem`
    [OpenPunctuation, InitialQuote, FinalQuote, DashPunctuation, OtherSymbol]
 
@@ -1609,6 +1611,21 @@ symbol = do
   c <- satisfy isSpecialChar
   unless (canPrecedeOpener c) updateLastStrPos
   return $ B.str $ T.singleton c
+
+-- A start-string between an opening character and the matching closing
+-- character, as in (*) or "*", is not inline markup.
+quotedSymbol :: Monad m => RSTParser m Inlines
+quotedSymbol = try $ do
+  opener <- oneOf "([{<\"'\8216\8220"
+  case lookup opener openersClosers of
+    Nothing -> mzero
+    Just closer ->
+      B.text . (\c -> T.pack [opener, c, closer])
+         <$> try (oneOf "*`|" <* char closer)
+ where
+  openersClosers = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'),
+                    ('"', '"'), ('\'', '\''),
+                    ('\8216', '\8217'), ('\8220', '\8221')]
 
 -- parses inline code, between codeStart and codeEnd
 code :: Monad m => RSTParser m Inlines

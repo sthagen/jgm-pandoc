@@ -1,5 +1,4 @@
 {-# LANGUAGE BangPatterns          #-}
-{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE FlexibleContexts      #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE ScopedTypeVariables   #-}
@@ -50,6 +49,8 @@ module Text.Pandoc.Shared (
                      compactify,
                      compactifyDL,
                      compactifyTable,
+                     plainToPara,
+                     paraToPlain,
                      linesToPara,
                      figureDiv,
                      makeSections,
@@ -96,7 +97,7 @@ import Data.Char (isAlpha, isLower, isSpace, isUpper, toLower, isAlphaNum,
                   SpacingCombiningMark, EnclosingMark, ConnectorPunctuation))
 import Data.List (find, groupBy, intercalate, intersperse, union)
 import qualified Data.List as L
-import qualified Data.Map as M
+import qualified Text.Pandoc.MetaFields as MF
 import Data.Maybe (mapMaybe)
 import Data.Monoid (Any (..), All (..) )
 import Data.Semigroup (Min (..))
@@ -204,14 +205,20 @@ trimr = T.dropWhileEnd isWS
 
 -- | Trim leading space and trailing space unless after \.
 trimMath :: T.Text -> T.Text
-trimMath = triml . T.reverse . stripBeginSpace . T.reverse -- no Text.spanEnd
+trimMath = trimBegin . trimEnd
   where
-    stripBeginSpace t
-      | T.null pref = t
-      | Just ('\\', _) <- T.uncons suff = T.cons (T.last pref) suff
-      | otherwise = suff
-      where
-        (pref, suff) = T.span isWS t
+    trimBegin = collapseInitialNewlines . T.dropWhile isSpaceOrTab
+    collapseInitialNewlines t = case T.uncons t of
+                                  Just ('\n',_) -> "\n" <> triml t
+                                  _ -> t
+    trimEnd = readdSpace . collapseFinalNewlines . T.dropWhileEnd isSpaceOrTab
+    readdSpace t = case T.unsnoc t of
+                     Just (_, '\\') -> t <> " " -- ends with '\_'
+                     _ -> t
+    collapseFinalNewlines t = case T.unsnoc t of
+                                 Just (_, '\n') -> trimr t <> "\n"
+                                 _ -> t
+    isSpaceOrTab c = c == ' ' || c == '\t'
 
 -- | Strip leading and trailing characters from string
 stripFirstAndLast :: T.Text -> T.Text
@@ -457,10 +464,15 @@ compactify items =
              -> items
            _ -> map (fmap plainToPara) items
 
+-- | Convert a @Plain@ block to a @Para@; leave other blocks unchanged.
 plainToPara :: Block -> Block
 plainToPara (Plain ils) = Para ils
 plainToPara x = x
 
+-- | Convert a @Para@ block to a @Plain@; leave other blocks unchanged.
+paraToPlain :: Block -> Block
+paraToPlain (Para ils) = Plain ils
+paraToPlain x = x
 
 -- | Like @compactify@, but acts on items of definition lists.
 compactifyDL :: [(Inlines, [Blocks])] -> [(Inlines, [Blocks])]
@@ -489,9 +501,11 @@ compactifyTable x = if isSimpleTable x
   isSimpleCell [Para _] = All True
   isSimpleCell [Plain _] = All True
   isSimpleCell _ = All False
-  isSimpleTable = getAll . query isSimpleCell
-  paraToPlain (Para ils) = Plain ils
-  paraToPlain b = b
+  -- check only lists inside tables, not a list containing a table:
+  isSimpleTable = getAll . query isSimpleTableBlock
+  isSimpleTableBlock :: Block -> All
+  isSimpleTableBlock b@Table{} = query isSimpleCell b
+  isSimpleTableBlock _ = All True
   -- walk descends into the notes, so we need to fix them back up:
   fixNotes (Note [Plain ils]) = Note [Para ils]
   fixNotes i = i
@@ -770,9 +784,10 @@ addMetaField :: ToMetaValue a
              -> Meta
              -> Meta
 addMetaField key val (Meta meta) =
-  Meta $ M.insertWith combine key (toMetaValue val) meta
-  where combine newval (MetaList xs) = MetaList (xs ++ tolist newval)
-        combine newval x             = MetaList [x, newval]
+  Meta $ MF.alter (Just . maybe newval (combine newval)) key meta
+  where newval = toMetaValue val
+        combine newval' (MetaList xs) = MetaList (xs ++ tolist newval')
+        combine newval' x            = MetaList [x, newval']
         tolist (MetaList ys) = ys
         tolist y             = [y]
 

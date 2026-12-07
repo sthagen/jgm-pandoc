@@ -40,8 +40,9 @@ import Data.Monoid (Any (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Network.URI (unEscapeString)
-import Text.DocTemplates (Context(..), FromContext(lookupContext), Val(..), renderTemplate)
+import Text.DocTemplates (Context(..), FromContext(lookupContext), Val(..))
 import qualified Data.Map as M
+import qualified Data.HashMap.Strict.InsOrd as OM
 import Text.Collate.Lang (renderLang)
 import Text.Pandoc.Class.PandocMonad (PandocMonad, getPOSIXTime, lookupEnv,
                                       report, toLang)
@@ -128,9 +129,6 @@ pandocToLaTeX options (Pandoc meta blocks) = do
   let blocks' = if method == Biblatex || method == Natbib
                    then filter (not . isRefsDiv) blocks
                    else blocks
-  let colwidth = if writerWrapText options == WrapAuto
-                    then Just $ writerColumns options
-                    else Nothing
   docLangs <- catMaybes <$>
       mapM (toLang . Just) (nubOrd (query (extract "lang") blocks))
   mblang <- toLang $ case getLang options meta of
@@ -246,6 +244,7 @@ pandocToLaTeX options (Pandoc meta blocks) = do
                   defField "documentclass" documentClass $
                   defField "verbatim-in-note" (stVerbInNote st) $
                   defField "tables" (stTable st) $
+                  defField "deferred-notes" (stDeferredNoteNum st > 0) $
                   defField "multirow" (stMultiRow st) $
                   defField "cancel" (stCancel st) $
                   defField "strikeout" (stStrikeout st) $
@@ -298,7 +297,7 @@ pandocToLaTeX options (Pandoc meta blocks) = do
                       _   -> id) .
                   maybe id (defField "pdf-trailer-id") trailerID $
                   (if not (null (pdfStandards pdfStd)) || isJust (pdfVersion pdfStd)
-                    then resetField "pdfstandard" $ MapVal $ Context $ M.fromList
+                    then resetField "pdfstandard" $ MapVal $ Context $ OM.fromList
                            [ ("standards", ListVal $ map (SimpleVal . literal) (pdfStandards pdfStd))
                            , ("version", maybe NullVal (SimpleVal . literal) (pdfVersion pdfStd))
                            , ("tagging", BoolVal (pdfTagging pdfStd))
@@ -326,10 +325,7 @@ pandocToLaTeX options (Pandoc meta blocks) = do
         $ defField "latex-dir-rtl"
            ((render Nothing <$> getField "dir" context) ==
                Just ("rtl" :: Text)) context
-  return $ render colwidth $
-    case writerTemplate options of
-       Nothing  -> main
-       Just tpl -> renderTemplate tpl context'
+  return $ renderWithTemplate options context' main
 
 -- Commas in title-meta need to be put in braces; see #10501
 escapeCommas :: Text -> Text
@@ -771,12 +767,12 @@ defListItemToLaTeX (term, defs) = do
     modify $ \s -> s{ stInItem = True }
     term' <- withExternalNotes $ inlineListToLaTeX term
     modify $ \s -> s{ stInItem = False }
-    -- put braces around term if it contains an internal link,
-    -- since otherwise we get bad bracket interactions: \item[\hyperref[..]
-    let isInternalLink (Link _ _ (src,_))
+    -- put braces around term if it contains an internal link or an =:
+    let needsBraces (Link _ _ (src,_))
           | Just ('#', _) <- T.uncons src = True
-        isInternalLink _                  = False
-    let term'' = if any isInternalLink term
+        needsBraces (Str t) = T.any (=='=') t
+        needsBraces _ = False
+    let term'' = if any needsBraces term
                     then braces term'
                     else term'
     def'  <- case concat defs of
@@ -1084,7 +1080,7 @@ inlineToLaTeX (Math _ str)
   | isMathEnv str -- see #9711
   = do setEmptyLine False
        when (needsCancel str) $ modify $ \st -> st{ stCancel = True }
-       pure $ literal str
+       pure $ cr <> literal (trim str) <> cr
 inlineToLaTeX (Math InlineMath str) = do
   setEmptyLine False
   inSoul <- gets stInSoulCommand
@@ -1226,6 +1222,7 @@ inlineToLaTeX (Image attr@(_,_,kvs) description (source, _)) = do
 inlineToLaTeX (Note contents) = do
   setEmptyLine False
   modify (\s -> s{stInNote = True })
+  numNotesBefore <- gets (length . stNotes)
   contents' <- withExternalNotes $ blockListToLaTeX contents
   modify (\s -> s {stInNote = False })
   let optnl = case reverse contents of
@@ -1244,8 +1241,14 @@ inlineToLaTeX (Note contents) = do
   externalNotes <- gets stExternalNotes
   if externalNotes
      then do
-       modify $ \st -> st{ stNotes = noteContents : stNotes st }
-       return "\\footnotemark{}"
+       -- the marks of notes nested in this one are only set when
+       -- this note's text is typeset, so their texts must come after it
+       notes <- gets stNotes
+       let (nested, rest) = splitAt (length notes - numNotesBefore) notes
+       num <- gets ((+ 1) . stDeferredNoteNum)
+       modify $ \st -> st{ stNotes = nested ++ (num, noteContents) : rest
+                         , stDeferredNoteNum = num }
+       return $ "\\pandocfootnotemark" <> braces (text (show num))
        -- note: a \n before } needed when note ends with a Verbatim environment
        else return $ "\\footnote" <> beamerMark <> braces noteContents
 

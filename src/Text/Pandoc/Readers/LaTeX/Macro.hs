@@ -1,3 +1,4 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
 module Text.Pandoc.Readers.LaTeX.Macro
   ( macroDef
@@ -12,9 +13,10 @@ import Text.Pandoc.Shared (safeRead)
 import Text.Pandoc.Parsing hiding (blankline, mathDisplay, mathInline,
                             optional, space, spaces, withRaw, (<|>))
 import Control.Applicative ((<|>), optional)
-import Control.Monad (guard)
+import Control.Monad (guard, mzero, when)
 import Data.Char (chr, isLetter, ord)
 import qualified Data.Map as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -32,11 +34,14 @@ macroDef constructor = do
       guardDisabled Ext_latex_macros)
      <|> return mempty
   where commandDef = do
-          nameMacroPairs <- newcommand <|> newDocumentCommand <|>
+          nameMacroPairs <- characterDef <|> newcommand <|>
+            newDocumentCommand <|>
             newDocumentEnvironment <|> commandCopy <|> environmentCopy <|>
             checkGlobal (letmacro <|> edefmacro <|> defmacro <|> newif)
           guardDisabled Ext_latex_macros <|>
-            mapM_ insertMacro nameMacroPairs
+            mapM_ insertMacro
+              (filter ((`Set.notMember` pandocInternalMacros) . fst)
+                      nameMacroPairs)
         environmentDef = do
           mbenv <- newenvironment
           case mbenv of
@@ -50,6 +55,13 @@ macroDef constructor = do
         -- @\newcommand{\envname}[n-args][default]{begin}@
         -- @\newcommand{\endenvname}@
 
+-- | Macros defined in pandoc's LaTeX template and handled directly
+-- by the reader. Their definitions are too complex for the reader's
+-- macro expansion, so we ignore them.
+pandocInternalMacros :: Set.Set Text
+pandocInternalMacros = Set.fromList
+  [ "pandocbounded", "pandocfootnotemark", "pandocfootnotetext" ]
+
 -- | Control sequences that can begin a macro definition.  This
 -- must include every control sequence that one of the parsers
 -- used in 'macroDef' can start with.
@@ -58,6 +70,7 @@ macroDefCommands = Set.fromList
   [ "global"  -- see checkGlobal
   , "let", "edef", "xdef", "def", "gdef", "newif"
   , "newcommand", "renewcommand", "providecommand"
+  , "algnewcommand", "algrenewcommand"
   , "DeclareMathOperator", "DeclareRobustCommand"
   , "NewDocumentCommand", "RenewDocumentCommand"
   , "ProvideDocumentCommand", "DeclareDocumentCommand"
@@ -86,13 +99,45 @@ lookupMacro name = do
      Just m -> return m
      Nothing -> fail "Macro not found"
 
+-- | A definition whose name is a character the author has made active,
+-- as in @\\def~{...}@ or @\\gdef:{...}@.  Pandoc does not track
+-- category codes, so such a definition is read and ignored.
+characterDef :: PandocMonad m => LP m [(Text, Macro)]
+characterDef = try $ do
+  optional (controlSeq "global")
+  Tok _ (CtrlSeq cmd) _ <- anyControlSeq
+  withVerbatimMode $
+    -- the body must be braced (or, for \let, a control sequence), so
+    -- that text such as "\newcommand." is not taken for a definition
+    if | cmd `elem` ["def", "gdef", "edef", "xdef"] -> do
+           _ <- activeChar
+           _ <- many (argspecArg <|> argspecPattern True)
+           [] <$ braced
+       | cmd == "let" -> do
+           _ <- activeChar
+           optional (symbol '=')
+           sp
+           [] <$ anyControlSeq
+       | cmd `elem` ["newcommand", "renewcommand", "providecommand"] -> do
+           optional (symbol '*')
+           sp
+           _ <- activeChar <|>
+                  (symbol '{' *> spaces *> activeChar <* spaces <* symbol '}')
+           optional (try bracketedNum)
+           optional (try bracketedToks)
+           [] <$ braced
+       | otherwise -> mzero
+ where
+  activeChar = satisfyTok $ \(Tok _ toktype t) ->
+    toktype == Symbol && t `notElem` ["{", "}", "\\"]
+
 letmacro :: PandocMonad m => LP m [(Text, Macro)]
 letmacro = do
   controlSeq "let"
   withVerbatimMode $ do
     Tok _ (CtrlSeq name) _ <- anyControlSeq
     optional $ symbol '='
-    spaces
+    sp
     -- we first parse in verbatim mode, and then expand macros,
     -- because we don't want \let\foo\bar to turn into
     -- \let\foo hello if we have previously \def\bar{hello}
@@ -107,17 +152,34 @@ letmacro = do
 
 checkGlobal :: PandocMonad m => LP m [(Text, Macro)] -> LP m [(Text, Macro)]
 checkGlobal p =
-  (controlSeq "global" *>
+  try (controlSeq "global" *>
       (map (\(n, Macro _ expand arg optarg contents) ->
                 (n, Macro GlobalScope expand arg optarg contents)) <$> p))
    <|> p
+
+-- | Parse the name in @\def\name@ and similar definitions, which may
+-- follow on the next line, as in TeX. A line end after a name that is a
+-- control word is skipped too, so that it is not taken for parameter
+-- text (@\def\foo@ may be followed by its parameter text or body on the
+-- next line).
+macroName :: PandocMonad m => LP m Tok
+macroName = do
+  sp
+  t@(Tok _ (CtrlSeq name) _) <- anyControlSeq
+  when (isControlWord name) sp
+  return t
+
+-- | Is this the name of a control word (rather than a control symbol)?
+-- TeX skips spaces after a control word.
+isControlWord :: Text -> Bool
+isControlWord n = not (T.null n) && T.all (\c -> isLetter c || c == '@') n
 
 edefmacro :: PandocMonad m => LP m [(Text, Macro)]
 edefmacro = do
   scope <- (GroupScope <$ controlSeq "edef")
        <|> (GlobalScope <$ controlSeq "xdef")
   (name, contents) <- withVerbatimMode $ do
-    Tok _ (CtrlSeq name) _ <- anyControlSeq
+    Tok _ (CtrlSeq name) _ <- macroName
     -- we first parse in verbatim mode, and then expand macros,
     -- because we don't want \let\foo\bar to turn into
     -- \let\foo hello if we have previously \def\bar{hello}
@@ -134,8 +196,11 @@ defmacro = do
   scope <- (GroupScope <$ controlSeq "def")
        <|> (GlobalScope <$ controlSeq "gdef")
   withVerbatimMode $ do
-    Tok _ (CtrlSeq name) _ <- anyControlSeq
-    argspecs <- many (argspecArg <|> argspecPattern)
+    Tok _ (CtrlSeq name) _ <- macroName
+    argspecs <- filter (not . isEmptyPattern) <$>
+                  (try (many (argspecArg <|> argspecPattern True)
+                          <* lookAhead (symbol '{'))
+                   <|> many (argspecArg <|> argspecPattern False))
     contents <- bracedOrToken
     return [(name, Macro scope ExpandWhenUsed argspecs Nothing contents)]
 
@@ -178,30 +243,86 @@ argspecArg = do
   Tok _ (Arg i) _ <- satisfyTok isArgTok
   return $ ArgNum i
 
-argspecPattern :: PandocMonad m => LP m ArgSpec
-argspecPattern =
-  Pattern <$> many1 (satisfyTok (\(Tok _ toktype' txt) ->
-                              (toktype' == Symbol || toktype' == Word) &&
-                              (txt /= "{" && txt /= "\\" && txt /= "}")))
+-- | Parse delimiter tokens in the parameter text of a @\def@. With
+-- @full@, any token but a brace may be a delimiter, as in TeX: this
+-- includes spaces and control sequences (e.g. in @\def\item#1. {...}@
+-- or @\def\pair#1\and#2{...}@). Whitespace is normalized as TeX does:
+-- a run of spaces is one space, and spaces after a control word and
+-- comments with their line end are skipped. The parameter text only
+-- continues on the next line after a comment, so that a definition
+-- without a braced body, such as @\def\foo\bar@, does not take the
+-- following lines up to the next brace as its parameter text. Without
+-- @full@, only symbols and words are accepted, which allows such
+-- definitions.
+argspecPattern :: PandocMonad m => Bool -> LP m ArgSpec
+argspecPattern full =
+  Pattern . normalize . concat <$> many1 delimToks
+ where
+  delimToks = do
+    t <- satisfyTok isDelimTok
+    case t of
+      Tok _ Comment _ -> (t :) <$> option [] ((:[]) <$> satisfyTok isNewline)
+      _               -> pure [t]
+  isNewline (Tok _ toktype _) = toktype == Newline
+  isDelimTok (Tok _ toktype txt) =
+    case toktype of
+      Symbol    -> txt /= "{" && txt /= "\\" && txt /= "}"
+      Word      -> True
+      Spaces    -> full
+      Comment   -> full
+      CtrlSeq _ -> full
+      _         -> False
+  normalize ts =
+    case ts of
+      [] -> []
+      Tok _ Comment _ : rest -> normalize (dropLineEnd rest)
+      t@(Tok _ (CtrlSeq n) _) : rest
+        | isControlWord n -> t : normalize (dropWhile isWhite rest)
+      t@(Tok pos _ _) : _
+        | isWhite t -> Tok pos Spaces " " : normalize (dropWhile isWhite ts)
+      t : rest -> t : normalize rest
+  isWhite (Tok _ toktype _) = toktype == Spaces || toktype == Newline
+  dropLineEnd ts =
+    case ts of
+      Tok _ Newline _ : rest -> dropWhile (\(Tok _ tt _) -> tt == Spaces) rest
+      _ -> ts
+
+-- | A pattern can be empty after normalization (e.g. only a comment).
+isEmptyPattern :: ArgSpec -> Bool
+isEmptyPattern (Pattern []) = True
+isEmptyPattern _            = False
 
 newcommand :: PandocMonad m => LP m [(Text, Macro)]
 newcommand = do
-  Tok pos (CtrlSeq mtype) _ <- controlSeq "newcommand" <|>
+  Tok pos (CtrlSeq mtype') _ <- controlSeq "newcommand" <|>
                              controlSeq "renewcommand" <|>
                              controlSeq "providecommand" <|>
+                             controlSeq "algnewcommand" <|>
+                             controlSeq "algrenewcommand" <|>
                              controlSeq "DeclareMathOperator" <|>
                              controlSeq "DeclareRobustCommand"
+  -- algpseudocode's \algnewcommand and \algrenewcommand are
+  -- \newcommand and \renewcommand:
+  let mtype = fromMaybe mtype' (T.stripPrefix "alg" mtype')
   withVerbatimMode $ do
-    Tok _ (CtrlSeq name) txt <- do
+    (Tok _ (CtrlSeq name) txt, extra) <- do
       optional (symbol '*')
-      anyControlSeq <|>
-        (symbol '{' *> spaces *> anyControlSeq <* spaces <* symbol '}')
-    spaces
-    numargs <- option 0 $ try bracketedNum
-    let argspecs = map ArgNum [1..numargs]
-    spaces
+      sp
+      ((\t -> (t, [])) <$> anyControlSeq) <|> bracedName
+    -- Tokens after the name, as in \DeclareMathOperator{\Pol2}:
+    -- \DeclareRobustCommand (and so \DeclareMathOperator) makes them
+    -- delimiters, as \def would, while \newcommand reads [n] there
+    -- as the number of arguments.
+    let delimited = not (null extra) &&
+          mtype `elem` ["DeclareMathOperator", "DeclareRobustCommand"]
+    innerNumargs <- case extra of
+      [] -> pure Nothing
+      _ | delimited -> pure Nothing
+        | otherwise -> maybe mzero (pure . Just) (bracketedNumIn extra)
+    numargs <- maybe (option 0 $ try bracketedNum) pure innerNumargs
+    let argspecs = [Pattern extra | delimited] ++ map ArgNum [1..numargs]
     optarg <- option Nothing $ Just <$> try bracketedToks
-    spaces
+    sp
     contents' <- bracedOrToken
     let contents =
          case mtype of
@@ -221,6 +342,23 @@ newcommand = do
           _ -> [] <$ report (MacroAlreadyDefined txt pos))
       <|> pure [(name, macro)]
 
+-- | The name in @\\newcommand{\\foo}@, with any tokens that follow
+-- it inside the braces.  LaTeX strips the braces around the name more
+-- than once, so @\\newcommand{{\\foo}}@ also defines @\\foo@.
+bracedName :: PandocMonad m => LP m (Tok, [Tok])
+bracedName =
+  symbol '{' *> spaces *> (bracedName <|> nameWithTokens)
+    <* spaces <* symbol '}'
+ where
+  nameWithTokens = (,) <$> anyControlSeq <*> many (try (spaces *> nameTok))
+  nameTok = satisfyTok $ \(Tok _ toktype t) ->
+    toktype /= Spaces && toktype /= Newline && t /= "{" && t /= "}"
+
+-- | The number in tokens of the form @[n]@.
+bracketedNumIn :: [Tok] -> Maybe Int
+bracketedNumIn [Tok _ Symbol "[", Tok _ Word n, Tok _ Symbol "]"] = safeRead n
+bracketedNumIn _ = Nothing
+
 -- | Parses a definition of the form
 -- @\NewDocumentCommand\cmd{argspec}{body}@ (and the Renew, Provide,
 -- Declare, and Expandable variants), with xparse (LaTeX3) argument
@@ -238,12 +376,12 @@ newDocumentCommand = try $ do
     <|> controlSeq "DeclareExpandableDocumentCommand"
   withVerbatimMode $ do
     Tok _ (CtrlSeq name) txt <- do
-      spaces
+      sp
       anyControlSeq <|>
         (symbol '{' *> spaces *> anyControlSeq <* spaces <* symbol '}')
-    spaces
+    sp
     (argspecs, _) <- xparseArgSpecs False
-    spaces
+    sp
     contents <- bracedOrToken
     let macro = Macro GroupScope ExpandWhenUsed argspecs Nothing contents
     (do lookupMacro name
@@ -271,12 +409,11 @@ newDocumentEnvironment = try $ do
     <|> controlSeq "ProvideDocumentEnvironment"
     <|> controlSeq "DeclareDocumentEnvironment"
   withVerbatimMode $ do
-    spaces
     name <- T.strip . untokenize <$> braced
-    spaces
+    sp
     (argspecs, usesBody) <- xparseArgSpecs True
-    startcontents <- spaces >> bracedOrToken
-    endcontents <- spaces >> bracedOrToken
+    startcontents <- sp >> bracedOrToken
+    endcontents <- sp >> bracedOrToken
     -- we need the environment to be in a group so macros defined
     -- inside behave correctly:
     let bg = Tok pos (CtrlSeq "bgroup") "\\bgroup "
@@ -322,10 +459,10 @@ commandCopy = try $ do
     <|> controlSeq "DeclareCommandCopy"
   withVerbatimMode $ do
     Tok _ (CtrlSeq name) txt <- do
-      spaces
+      sp
       anyControlSeq <|>
         (symbol '{' *> spaces *> anyControlSeq <* spaces <* symbol '}')
-    spaces
+    sp
     target@(Tok _ (CtrlSeq targetName) _) <- anyControlSeq
     result <- (do m <- lookupMacro targetName
                   pure [(name, m)])
@@ -348,9 +485,7 @@ environmentCopy = try $ do
     <|> controlSeq "RenewEnvironmentCopy"
     <|> controlSeq "DeclareEnvironmentCopy"
   withVerbatimMode $ do
-    spaces
     name <- untokenize <$> braced
-    spaces
     target <- untokenize <$> braced
     let copyOne to from fallback =
           (do m <- lookupMacro from
@@ -464,15 +599,12 @@ newenvironment = do
                              controlSeq "provideenvironment"
   withVerbatimMode $ do
     optional $ symbol '*'
-    spaces
     name <- untokenize <$> braced
-    spaces
     numargs <- option 0 $ try bracketedNum
-    spaces
     optarg <- option Nothing $ Just <$> try bracketedToks
     let argspecs = map (\i -> ArgNum i) [1..numargs]
-    startcontents <- spaces >> bracedOrToken
-    endcontents <- spaces >> bracedOrToken
+    startcontents <- sp >> bracedOrToken
+    endcontents <- sp >> bracedOrToken
     -- we need the environment to be in a group so macros defined
     -- inside behave correctly:
     let bg = Tok pos (CtrlSeq "bgroup") "\\bgroup "

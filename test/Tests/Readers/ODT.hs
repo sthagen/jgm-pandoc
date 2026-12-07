@@ -16,7 +16,6 @@ module Tests.Readers.ODT (tests) where
 import Control.Monad (liftM)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as B
-import qualified Data.Map as M
 import Data.Text (unpack)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.Tasty
@@ -31,7 +30,19 @@ tests :: [TestTree]
 tests = testsComparingToMarkdown ++ testsComparingToNative ++
         [ testGroup "fodt" (fodtTestsComparingToMarkdown ++
                             fodtTestsComparingToNative ++
-                            fodtTestsComparingToOwnNative) ]
+                            fodtTestsComparingToOwnNative)
+        , testGroup "styles extension"
+          [ unsafePerformIO $ liftM (test id "enabled")
+              (compareFODTToNative stylesopts "odt/fodt/styles.fodt"
+                                              "odt/fodt-native/styles.native")
+          , unsafePerformIO $ liftM (test id "disabled")
+              (compareFODTToNative defopts "odt/fodt/styles.fodt"
+                                           "odt/fodt-native/styles-off.native")
+          ]
+        ]
+  where
+    stylesopts = defopts{ readerExtensions = enableExtension Ext_styles
+                                               (readerExtensions defopts) }
 
 testsComparingToMarkdown :: [TestTree]
 testsComparingToMarkdown    = map nameToTest namesOfTestsComparingToMarkdown
@@ -127,8 +138,8 @@ instance ToString NoNormPandoc where
   toString d = unpack $
                purely (writeNative def{ writerTemplate = s }) $ toPandoc d
    where s = case d of
-                  NoNormPandoc (Pandoc (Meta m) _)
-                    | M.null m  -> Nothing
+                  NoNormPandoc (Pandoc m _)
+                    | isNullMeta m -> Nothing
                     | otherwise -> Just mempty -- need this for Meta output
 
 instance ToPandoc NoNormPandoc where
@@ -259,6 +270,7 @@ namesOfTestsComparingToNative   = [ "blockquote"
                                   , "inlinedCode"
                                   , "listContinueNumbering"
                                   , "listContinueNumbering2"
+                                  , "listContinueNumbering3"
                                   , "orderedListMixed"
                                   , "orderedListRoman"
                                   , "orderedListSimple"
